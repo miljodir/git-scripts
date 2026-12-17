@@ -12,6 +12,12 @@ at least one configured context, unless a repository-to-namespace mapping exists
 Deletion is disabled by default; pass -EnableDelete to actually remove
 manifests.
 
+The final summary reports manifest counts per repository and highlights
+repositories where every manifest is a deletion candidate in red. Repositories
+with no Kubernetes tag or digest references are flagged as manual deletion
+candidates (yellow, or appended to the red line).
+Use -Verbose to see individual candidate digests during a dry run.
+
 For performance, kubectl reads run concurrently, and manifest listing and
 deletion call the ACR data-plane REST API directly over a pooled HTTP client
 instead of starting one az process per repository or manifest. Azure CLI is
@@ -833,7 +839,7 @@ function Remove-AcrManifest {
             Write-Warning "Manifest $($Operation.Label) was already deleted."
         }
 
-        Write-Host "Deleted $($deleteProgress.Completed)/$($deleteProgress.Total): $($Operation.Label)"
+        Write-Verbose "Deleted $($deleteProgress.Completed)/$($deleteProgress.Total): $($Operation.Label)"
     }
 
     if ($deleteFailures.Count -gt 0) {
@@ -1581,6 +1587,9 @@ foreach ($digestReference in $usedDigestsForCleanup) {
 }
 
 $totalDeleteCandidates = 0
+$totalProtected = 0
+$totalSkippedManifests = 0
+$repositorySummaries = [System.Collections.Generic.List[object]]::new()
 $approvedImagesToDelete = [System.Collections.Generic.List[string]]::new()
 $repositoryIndex = 0
 $acrClient = $null
@@ -1604,9 +1613,9 @@ foreach ($repository in $repositoriesToProcess) {
 
     $manifests = $manifestsByRepository[$repository]
     $imagesToDelete = [System.Collections.Generic.List[object]]::new()
-    $protectedByLatestCount = 0
     $protectedByDigestCount = 0
     $protectedByTagCount = 0
+    $skippedManifestCount = 0
     $usedTagsProtectedByLatest = [System.Collections.Generic.List[string]]::new()
     $manifestCount = @($manifests).Count
     $repositoryKey = $repository.ToLowerInvariant()
@@ -1619,6 +1628,7 @@ foreach ($repository in $repositoriesToProcess) {
     foreach ($manifest in @($manifests)) {
         $digest = $manifest.digest
         if ([string]::IsNullOrWhiteSpace($digest)) {
+            $skippedManifestCount++
             Write-Warning "Skipping manifest without digest in repository '$repository'."
             continue
         }
@@ -1641,8 +1651,6 @@ foreach ($repository in $repositoriesToProcess) {
         }
 
         if ($hasLatestTag) {
-            $protectedByLatestCount++
-
             if ($usedTagsOnManifest.Count -gt 0) {
                 $protectedByTagCount++
 
@@ -1680,12 +1688,22 @@ foreach ($repository in $repositoriesToProcess) {
             }
         }
         else {
-            Write-Host "Would delete $imageName"
+            Write-Verbose "Would delete $imageName"
         }
     }
 
+    $protectedCount = $manifestCount - $imagesToDelete.Count - $skippedManifestCount
     $totalDeleteCandidates += $imagesToDelete.Count
-    Write-Host "[$repositoryIndex/$($repositoriesToProcess.Count)] $repository summary: $protectedByLatestCount manifest(s) protected by latest tag, $protectedByDigestCount manifest(s) protected by digest, $protectedByTagCount manifest(s) protected by cluster tag reference, $($imagesToDelete.Count) deletion candidate(s)."
+    $totalProtected += $protectedCount
+    $totalSkippedManifests += $skippedManifestCount
+    $repositorySummaries.Add([pscustomobject]@{
+        Repository       = $repository
+        Total            = $manifestCount
+        DeleteCandidates = $imagesToDelete.Count
+        Protected        = $protectedCount
+        Skipped          = $skippedManifestCount
+        HasNoReferences  = ($usedTagNamesForRepository.Count -eq 0 -and $usedDigestCountForRepository -eq 0)
+    })
 
     if ($usedTagNamesForRepository.Count -gt 0 -and $protectedByTagCount -eq 0) {
         if ($protectedByDigestCount -gt 0) {
@@ -1699,21 +1717,37 @@ foreach ($repository in $repositoriesToProcess) {
     if ($usedTagsProtectedByLatest.Count -gt 0) {
         Write-Warning "Kubernetes tag reference(s) in '$repository' matched manifest(s) that are also protected by latest tag: $(@($usedTagsProtectedByLatest | Sort-Object -Unique) -join ', ')"
     }
+}
 
-    if ($EnableDelete) {
-        Write-Host "Queued $($imagesToDelete.Count) unused image manifest(s) from repository $repository for deletion" -ForegroundColor Green
+$deletedCount = 0
+if ($EnableDelete -and $approvedImagesToDelete.Count -gt 0) {
+    $deletedCount = Remove-AcrManifest -Client $acrClient -ImageNames $approvedImagesToDelete.ToArray() -ThrottleLimit $DeleteThrottleLimit
+}
+
+Write-Host ""
+Write-Host "Cleanup summary for registry '$RegistryName' (manifest counts):"
+foreach ($summary in $repositorySummaries) {
+    $line = "  $($summary.Repository): $($summary.Total) total, $($summary.DeleteCandidates) deletion candidate(s), $($summary.Protected) protected, $($summary.Skipped) skipped"
+    $noReferencesNote = " - MANUAL DELETION CANDIDATE: no active Kubernetes references"
+    if ($summary.Total -gt 0 -and $summary.DeleteCandidates -eq $summary.Total) {
+        $redLine = "$line - ALL MANIFESTS ARE DELETION CANDIDATES"
+        if ($summary.HasNoReferences) {
+            $redLine += $noReferencesNote
+        }
+
+        Write-Host $redLine -ForegroundColor Red
+    }
+    elseif ($summary.HasNoReferences) {
+        Write-Host "$line$noReferencesNote" -ForegroundColor Yellow
     }
     else {
-        Write-Host "Would delete $($imagesToDelete.Count) unused image manifest(s) from repository $repository" -ForegroundColor Green
+        Write-Host $line
     }
 }
 
-if ($EnableDelete) {
-    $deletedCount = 0
-    if ($approvedImagesToDelete.Count -gt 0) {
-        $deletedCount = Remove-AcrManifest -Client $acrClient -ImageNames $approvedImagesToDelete.ToArray() -ThrottleLimit $DeleteThrottleLimit
-    }
+Write-Host "Totals: $($repositorySummaries.Count) repositories processed, $totalDeleteCandidates deletion candidate(s), $totalProtected protected, $totalSkippedManifests skipped manifest(s)."
 
+if ($EnableDelete) {
     Write-Host "Deleted $deletedCount of $totalDeleteCandidates unused image manifest(s) from registry '$RegistryName'." -ForegroundColor Green
 }
 else {

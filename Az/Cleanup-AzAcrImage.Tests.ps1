@@ -34,6 +34,7 @@ public class Stub {
     static readonly Dictionary<string, (string Digest, string[] Tags)[]> Manifests = new Dictionary<string, (string, string[])[]> {
         ["team-a/api"] = new[] { (D('1'), new[] { "v1" }), (D('2'), new[] { "v2" }), (D('3'), new[] { "latest" }), (D('4'), new string[0]), (D('5'), new[] { "v5" }) },
         ["team-a/web"] = new[] { (D('6'), new[] { "old" }), (D('7'), new[] { "cur" }) },
+        ["team-b/empty"] = Array.Empty<(string, string[])>(),
         ["team-b/svc"] = new[] { (D('8'), new[] { "x" }) },
         ["orphan/app"] = new[] { (D('b'), new[] { "y" }) },
         ["cloud-platform/tool"] = new[] { (D('9'), new[] { "a" }), (D('a'), new[] { "b" }) },
@@ -50,6 +51,7 @@ public class Stub {
     static readonly Dictionary<string, (string Namespace, object Resource)[]> PodsByContext = new Dictionary<string, (string Namespace, object Resource)[]> {
         ["d-aks"] = new[] {
             Pod("team-a", LoginServer + "/team-a/api:v2"),
+            Pod("team-a", LoginServer + "/team-a/api:latest"),
             Pod("team-a", LoginServer + "/team-a/web:cur", null, LoginServer + "/team-b/svc:x"),
             Pod("kube-system", "mcr.microsoft.com/other:1"),
         },
@@ -254,7 +256,7 @@ public class Stub {
     function D([char] $c) { "sha256:$([string]::new($c, 64))" }
 
     function Invoke-Cleanup {
-        param([hashtable] $Parameters = @{})
+        param([hashtable] $Parameters = @{}, [switch] $RawOutput)
 
         $arguments = @{
             RegistryName       = 'testacr'
@@ -263,7 +265,9 @@ public class Stub {
             RegistryEndpoint   = $script:endpoint
         } + $Parameters
 
-        & $script:cleanupScript @arguments 6>&1 3>&1 | ForEach-Object { "$_" }
+        & $script:cleanupScript @arguments 6>&1 4>&1 3>&1 | ForEach-Object {
+            if ($RawOutput) { $_ } else { "$_" }
+        }
     }
 
     function Get-ServerLog([string] $Kind) {
@@ -297,7 +301,7 @@ Describe 'Cleanup-AzAcrImage' {
     }
 
     It 'lists every page of manifests and only reports unused manifests in a dry run' {
-        $output = Invoke-Cleanup
+        $output = Invoke-Cleanup -Parameters @{ Verbose = $true }
 
         @(Get-ServerLog 'delete').Count | Should -Be 0
         @($output | Where-Object { $_ -match '^Would delete (\S+@\S+)$' } | ForEach-Object { $Matches[1] }) | Sort-Object | Should -Be $script:expectedDeletes
@@ -306,8 +310,25 @@ Describe 'Cleanup-AzAcrImage' {
         $output | Should -Contain "Dry run complete. Would delete 5 unused image manifest(s) from registry 'testacr'. Pass -EnableDelete to delete them."
     }
 
+    It 'summarizes manifest counts without printing digests and highlights only non-empty full deletions' {
+        $output = Invoke-Cleanup -RawOutput
+        $messages = @($output | ForEach-Object { "$_" })
+
+        ($messages -join "`n") | Should -Not -Match 'sha256:'
+        $messages | Should -Contain '  team-a/api: 5 total, 2 deletion candidate(s), 3 protected, 0 skipped'
+        $messages | Should -Contain '  team-a/web: 2 total, 1 deletion candidate(s), 1 protected, 0 skipped'
+        $messages | Should -Contain 'Totals: 5 repositories processed, 5 deletion candidate(s), 5 protected, 0 skipped manifest(s).'
+        $redMessages = @($output | Where-Object { $_.MessageData.ForegroundColor -eq 'Red' } | ForEach-Object { "$_" })
+        $redMessages.Count | Should -Be 1
+        $redMessages | Should -Contain '  team-b/svc: 1 total, 1 deletion candidate(s), 0 protected, 0 skipped - ALL MANIFESTS ARE DELETION CANDIDATES - MANUAL DELETION CANDIDATE: no active Kubernetes references'
+        $yellowMessages = @($output | Where-Object { $_.MessageData.ForegroundColor -eq 'Yellow' } | ForEach-Object { "$_" })
+        $yellowMessages | Should -Be @('  team-b/empty: 0 total, 0 deletion candidate(s), 0 protected, 0 skipped - MANUAL DELETION CANDIDATE: no active Kubernetes references')
+        [array]::IndexOf($messages, "Cleanup summary for registry 'testacr' (manifest counts):") |
+            Should -BeGreaterThan ([array]::IndexOf($messages, '[5/5] Evaluating 1 manifest(s) in team-b/svc...'))
+    }
+
     It 'ignores image values in Kubernetes metadata and protects running digests' {
-        $output = Invoke-Cleanup
+        $output = Invoke-Cleanup -Parameters @{ Verbose = $true }
         $output | Should -Contain "Would delete team-b/svc@$(D '8')"
         $output | Should -Not -Contain "Would delete team-a/api@$(D '4')"
         $output | Should -Not -Contain "Would delete team-a/api@$(D '3')"
@@ -320,6 +341,7 @@ Describe 'Cleanup-AzAcrImage' {
         Get-ServerLog 'token' | Should -Contain 'repository:team-a/api:delete'
         Get-ServerLog 'token' | Should -Contain 'repository:team-a/api:metadata_read'
         @(Get-ServerLog 'token' | Where-Object { $_ -eq 'repository:team-a/api:metadata_read' }).Count | Should -Be 1
+        ($output -join "`n") | Should -Not -Match 'sha256:'
         $output | Should -Contain "Deleted 5 of 5 unused image manifest(s) from registry 'testacr'."
         @(Get-Content $env:ACR_TEST_LOG | Where-Object { $_ -like 'az acr manifest*' -or $_ -like 'az acr repository delete*' }).Count | Should -Be 0
     }
@@ -355,7 +377,7 @@ Describe 'Cleanup-AzAcrImage' {
     }
 
     It 'only scans the namespaces of included repository prefixes' {
-        $output = Invoke-Cleanup -Parameters @{ IncludeRepositoryPrefix = 'team-a' }
+        $output = Invoke-Cleanup -Parameters @{ IncludeRepositoryPrefix = 'team-a'; Verbose = $true }
 
         $kubectlReads = @(Get-Content $env:ACR_TEST_LOG | Where-Object { $_ -like 'kubectl * get pods,*' })
         $kubectlReads.Count | Should -Be 2
