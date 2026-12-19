@@ -1,0 +1,124 @@
+BeforeAll {
+    $script:command = Join-Path $PSScriptRoot 'Update-ActionsLockfiles.ps1'
+
+    function gh {
+        $joined = $args -join ' '
+        $stub.calls += $joined
+        if ($args[0] -eq 'extension' -and $args[1] -eq 'list') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return 'gh actions-lock	github/gh-actions-lock	v0.4.1'
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/actions/checkout/releases/latest') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return 'v7.0.1'
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/github/codeql-action/releases/latest') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return 'v4.39.3'
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/tag-only/releases/latest') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
+            return $null
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/tag-only/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v1.0.0', 'v2.3.0', 'v3.0.0-beta.1')
+        }
+        if ($args[0] -eq 'actions-lock') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            if ('--no-fix' -in $args) {
+                return '{"valid":false,"findings":[]}'
+            }
+            if ('--verify' -notin $args) {
+                Set-Content -Path '.github/workflows/actions.lock' -Value "version: 'v0.0.3'`n"
+            }
+            return ''
+        }
+        Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+        return ''
+    }
+}
+
+Describe 'Update-ActionsLockfiles' {
+    BeforeEach {
+        $stub = @{ calls = @() }
+        $script:root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $script:root | Out-Null
+
+        foreach ($name in @('wl-app', 'cp-platform', 'terraform-mod', 'other-repo')) {
+            $repoDir = Join-Path $script:root $name
+            New-Item -ItemType Directory -Path (Join-Path $repoDir '.git') -Force | Out-Null
+            if ($name -ne 'cp-platform') {
+                $wfDir = Join-Path $repoDir '.github\workflows'
+                New-Item -ItemType Directory -Path $wfDir -Force | Out-Null
+            }
+        }
+
+        $sampleWorkflow = @"
+name: CI
+on: push
+jobs:
+  call-reusable:
+    uses: example-org/workflow-templates/.github/workflows/reusable.yaml@reusable/v1
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: github/codeql-action/init@v3 # keep comment
+      - uses: someorg/tag-only@v1.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./local-action
+      - uses: docker://alpine:3.20
+"@
+        Set-Content -Path (Join-Path $script:root 'wl-app\.github\workflows\ci.yml') -Value $sampleWorkflow
+        Set-Content -Path (Join-Path $script:root 'terraform-mod\.github\workflows\ci.yml') -Value $sampleWorkflow
+        Set-Content -Path (Join-Path $script:root 'other-repo\.github\workflows\ci.yml') -Value $sampleWorkflow
+    }
+
+    It 'filters by prefix, bumps major versions, preserves reusable/SHA/local refs, and runs gh actions-lock' {
+        foreach ($name in @('wl-app', 'terraform-mod')) {
+            $dir = Join-Path $script:root $name
+            Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+            git -C $dir init --quiet
+            git -C $dir config user.email test@example.com
+            git -C $dir config user.name Test
+            git -C $dir add .
+            git -C $dir commit -m init --quiet
+        }
+
+        $results = @(& $script:command -Root $script:root)
+
+        $results.Repository | Should -Be @('cp-platform', 'terraform-mod', 'wl-app')
+        ($results | Where-Object Repository -eq 'cp-platform').Status | Should -Be 'Skipped (no workflows)'
+
+        $wl = $results | Where-Object Repository -eq 'wl-app'
+        $wl.Status | Should -Be 'Updated'
+        $wl.Bumps | Should -Be 3
+        $wl.LockfileValid | Should -BeTrue
+
+        $updated = Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')
+        $updated | Should -Match 'actions/checkout@v7'
+        $updated | Should -Match 'github/codeql-action/init@v4 # keep comment'
+        $updated | Should -Match 'someorg/tag-only@v2'
+        $updated | Should -Match 'reusable\.yaml@reusable/v1'
+        $updated | Should -Match 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        $updated | Should -Match 'uses: \./local-action'
+        $updated | Should -Match 'uses: docker://alpine:3\.20'
+
+        Test-Path (Join-Path $script:root 'wl-app\.github\workflows\actions.lock') | Should -BeTrue
+
+        # Latest-release API should have been cached across wl-app and terraform-mod
+        ($stub.calls | Where-Object { $_ -eq 'api repos/actions/checkout/releases/latest --jq .tag_name' }).Count | Should -Be 1
+    }
+
+    It 'writes nothing in -WhatIf mode' {
+        $before = Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -WhatIf)
+
+        $results.Count | Should -Be 1
+        $results[0].Status | Should -Be 'WhatIf'
+        $results[0].Bumps | Should -Be 3
+        (Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')) | Should -Be $before
+        Test-Path (Join-Path $script:root 'wl-app\.github\workflows\actions.lock') | Should -BeFalse
+    }
+}
