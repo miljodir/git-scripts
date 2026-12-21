@@ -120,12 +120,93 @@ jobs:
 
     It 'writes nothing in -WhatIf mode' {
         $before = Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')
-        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -WhatIf)
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -WhatIf -AddMissingPermissions)
 
         $results.Count | Should -Be 1
         $results[0].Status | Should -Be 'WhatIf'
         $results[0].Bumps | Should -Be 4
+        $results[0].PermissionsAdded | Should -Be 1
         (Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')) | Should -Be $before
         Test-Path (Join-Path $script:root 'wl-app\.github\workflows\actions.lock') | Should -BeFalse
+    }
+
+    It 'adds inferred workflow permissions when -AddMissingPermissions is set and skips already-scoped or reusable workflows' {
+        $dir = Join-Path $script:root 'wl-app'
+        $wfDir = Join-Path $dir '.github\workflows'
+
+        Set-Content -Path (Join-Path $wfDir 'webhook.yml') -Value @"
+name: Webhook
+on:
+  repository_dispatch:
+    types: [webhook]
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'already-top.yml') -Value @"
+name: Already Top
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'already-jobs.yml') -Value @"
+name: Already Jobs
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'reusable.yml') -Value @"
+name: Reusable
+on:
+  workflow_call:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+"@
+
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -AddMissingPermissions -WarningAction SilentlyContinue)
+
+        $results.Count | Should -Be 1
+        $results[0].PermissionsAdded | Should -Be 2
+        $results[0].PermissionsReview | Should -Be 'ci.yml'
+
+        $webhook = Get-Content -Raw (Join-Path $wfDir 'webhook.yml')
+        $webhook | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
+
+        $ci = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
+        $ci | Should -Match '(?m)^permissions:\r?\n  contents: read\r?\n  id-token: write\r?\n\r?\njobs:'
+
+        $alreadyTop = Get-Content -Raw (Join-Path $wfDir 'already-top.yml')
+        ([regex]::Matches($alreadyTop, '(?m)^permissions:')).Count | Should -Be 1
+
+        $alreadyJobs = Get-Content -Raw (Join-Path $wfDir 'already-jobs.yml')
+        $alreadyJobs | Should -Not -Match '(?m)^permissions:'
+
+        $reusable = Get-Content -Raw (Join-Path $wfDir 'reusable.yml')
+        $reusable | Should -Not -Match '(?m)^permissions:'
     }
 }
