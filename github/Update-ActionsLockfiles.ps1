@@ -7,16 +7,17 @@ via `gh actions-lock`, and optionally runs `zizmor`.
 .DESCRIPTION
 Scans local git repositories under -Root whose directory name matches -Prefix
 (default: wl-, cp-, terraform-). For each repository containing workflows:
-  1. Bumps semver-tagged action `uses:` refs (e.g. actions/checkout@v6 -> @v7) to the
-     latest stable major version using cached GitHub release/tag lookups.
-     Reusable workflows, local/self-repo actions (./, $/), docker:// images, branch refs,
-     and full commit SHAs are left untouched.
+  1. Bumps semver-tagged action `uses:` refs (e.g. actions/checkout@v6 -> @v7) across
+     .github/workflows/*.y*ml and .github/actions/**/action.y*ml to the latest stable
+     major version using cached GitHub release/tag lookups. Reusable workflows, local/self-repo
+     actions (./, $/), docker:// images, branch refs, and full commit SHAs are left untouched.
   2. With -UnpinToMajor, rewrites specific minor/patch action refs (e.g. actions/checkout@v7.0.1
      or @7.0.1 -> @v7) and inline SHA pins with semver tag comments (e.g. @<sha> # v4.0.1 -> @v4)
-     to their actively maintained floating major tag (verifying the major tag points to the
-     latest semver release in that major, or falling back to the exact verified tag for SHA pins
-     when no maintained major tag exists). Automatically passes --no-narrow to `gh actions-lock`
-     so workflows stay on readable tags while commit SHAs live in actions.lock.
+     across workflows and composite actions (.github/actions/**/action.y*ml) to their actively
+     maintained floating major tag (verifying the major tag points to the latest semver release
+     in that major, or falling back to the exact verified tag for SHA pins when no maintained
+     major tag exists). Automatically passes --no-narrow to `gh actions-lock` so workflows
+     stay on readable tags while commit SHAs live in actions.lock.
   3. With -AddMissingPermissions, adds least-privilege `permissions:` blocks to workflows
      missing both workflow-level and full job-level permissions (skipping pure
      `workflow_call` reusable workflows), inspecting called local/remote reusable workflows
@@ -147,19 +148,39 @@ function Get-LatestStableMajorVersion {
     return $major
 }
 
+function Get-ActionReferenceFiles {
+    param([Parameter(Mandatory)][string] $RepoPath)
+
+    $files = [System.Collections.Generic.List[IO.FileInfo]]::new()
+
+    $workflowDir = Join-Path $RepoPath '.github\workflows'
+    if (Test-Path -LiteralPath $workflowDir -PathType Container) {
+        foreach ($f in (Get-ChildItem -LiteralPath $workflowDir -File | Where-Object { $_.Extension -in @('.yml', '.yaml') })) {
+            $files.Add($f)
+        }
+    }
+
+    $actionsDir = Join-Path $RepoPath '.github\actions'
+    if (Test-Path -LiteralPath $actionsDir -PathType Container) {
+        foreach ($f in (Get-ChildItem -LiteralPath $actionsDir -Recurse -File | Where-Object { $_.Name -in @('action.yml', 'action.yaml') })) {
+            $files.Add($f)
+        }
+    }
+
+    return $files.ToArray()
+}
+
 function Update-WorkflowMajorVersions {
     param(
         [Parameter(Mandatory)][string] $RepoPath,
         [switch] $WhatIfMode
     )
 
-    $workflowDir = Join-Path $RepoPath '.github\workflows'
-    $files = Get-ChildItem -LiteralPath $workflowDir -File |
-        Where-Object { $_.Extension -in @('.yml', '.yaml') }
-
+    $files = Get-ActionReferenceFiles -RepoPath $RepoPath
     $bumps = [System.Collections.Generic.List[pscustomobject]]::new()
 
     foreach ($file in $files) {
+        $relPath = $file.FullName.Substring($RepoPath.Length).TrimStart('\', '/').Replace('\', '/')
         $content = [IO.File]::ReadAllText($file.FullName)
 
         $updated = $script:UsesTagRegex.Replace($content, {
@@ -182,7 +203,7 @@ function Update-WorkflowMajorVersions {
 
             $targetRef = "v$latestMajor"
             $bumps.Add([pscustomobject]@{
-                File   = $file.Name
+                File   = $relPath
                 Action = $action
                 From   = $currentRef
                 To     = $targetRef
@@ -303,13 +324,11 @@ function Update-WorkflowToMajorRefs {
         [System.Collections.Generic.HashSet[string]] $AlreadyBumped
     )
 
-    $workflowDir = Join-Path $RepoPath '.github\workflows'
-    $files = Get-ChildItem -LiteralPath $workflowDir -File |
-        Where-Object { $_.Extension -in @('.yml', '.yaml') }
-
+    $files = Get-ActionReferenceFiles -RepoPath $RepoPath
     $unpinned = [System.Collections.Generic.List[pscustomobject]]::new()
 
     foreach ($file in $files) {
+        $relPath = $file.FullName.Substring($RepoPath.Length).TrimStart('\', '/').Replace('\', '/')
         $content = [IO.File]::ReadAllText($file.FullName)
 
         # 1. Unpin specific semver tags (e.g. @v7.0.1 or @7.0.1 -> @v7) when a maintained major tag exists.
@@ -325,7 +344,7 @@ function Update-WorkflowToMajorRefs {
             if ($currentRef -notmatch '\.') {
                 return $m.Value
             }
-            if ($AlreadyBumped -and $AlreadyBumped.Contains("$($file.Name)|$action|$currentRef")) {
+            if ($AlreadyBumped -and $AlreadyBumped.Contains("$relPath|$action|$currentRef")) {
                 return $m.Value
             }
 
@@ -335,12 +354,12 @@ function Update-WorkflowToMajorRefs {
 
             $targetRef = Resolve-MaintainedMajorTag -RepoSlug $repoSlug -Major $major
             if ($null -eq $targetRef) {
-                Write-Warning "$($file.Name): keeping $action@$currentRef (no maintained floating major tag v$major found upstream)."
+                Write-Warning "${relPath}: keeping $action@$currentRef (no maintained floating major tag v$major found upstream)."
                 return $m.Value
             }
 
             $unpinned.Add([pscustomobject]@{
-                File   = $file.Name
+                File   = $relPath
                 Action = $action
                 From   = $currentRef
                 To     = $targetRef
@@ -386,12 +405,12 @@ function Update-WorkflowToMajorRefs {
             }
 
             if ($null -eq $targetRef) {
-                Write-Warning "$($file.Name): keeping inline SHA for $action@$sha (# $commentTag does not resolve to a maintained major tag or matching release tag)."
+                Write-Warning "${relPath}: keeping inline SHA for $action@$sha (# $commentTag does not resolve to a maintained major tag or matching release tag)."
                 return $m.Value
             }
 
             $unpinned.Add([pscustomobject]@{
-                File   = $file.Name
+                File   = $relPath
                 Action = $action
                 From   = "$sha ($commentTag)"
                 To     = $targetRef

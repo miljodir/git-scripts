@@ -548,4 +548,40 @@ jobs:
         (Get-Content -Raw (Join-Path $wfDir 'multi-readonly.yml')) | Should -Match '(?m)^permissions:\r?\n  contents: read'
         (Get-Content -Raw (Join-Path $wfDir 'write-all.yml')) | Should -Match '(?m)^permissions: write-all'
     }
+
+    It 'bumps major versions and unpins refs inside .github/actions/**/action.y*ml' {
+        $dir = Join-Path $script:root 'wl-app'
+        $actDir = Join-Path $dir '.github\actions\fetch-token'
+        New-Item -ItemType Directory -Path $actDir -Force | Out-Null
+
+        Set-Content -Path (Join-Path $actDir 'action.yaml') -Value @"
+name: Fetch Token
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v3
+    - uses: azure/login@v3.1.1
+    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+"@
+
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        # Dry run must not modify action.yaml
+        $before = Get-Content -Raw (Join-Path $actDir 'action.yaml')
+        $whatIf = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WhatIf -WarningAction SilentlyContinue)
+        (Get-Content -Raw (Join-Path $actDir 'action.yaml')) | Should -Be $before
+
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WarningAction SilentlyContinue)
+        $results[0].Status | Should -Be 'Updated'
+
+        $updated = Get-Content -Raw (Join-Path $actDir 'action.yaml')
+        $updated | Should -Match '- uses: actions/checkout@v7\r?\n'
+        $updated | Should -Match '- uses: azure/login@v3\r?\n'
+        $updated | Should -Match '- uses: hashicorp/setup-terraform@v4\r?\n'
+    }
 }
