@@ -417,4 +417,36 @@ jobs:
         # Must invoke gh actions-lock with --no-narrow so major refs are preserved
         ($stub.calls | Where-Object { $_ -eq 'actions-lock --no-interactive --no-narrow' }).Count | Should -Be 1
     }
+
+    It 'supports -ZizmorFix (safe default) and -ZizmorFixMode all|unsafe-only' {
+        $dir = Join-Path $script:root 'wl-app'
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        $zizmorCalls = [System.Collections.Generic.List[string]]::new()
+        function zizmor {
+            $zizmorCalls.Add($args -join ' ')
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return '[]'
+        }
+
+        # -ZizmorFix defaults to --fix=safe
+        $null = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -ZizmorFix)
+        $zizmorCalls | Should -Contain '--fix=safe --collect=workflows,actions .'
+
+        # -ZizmorFixMode all enables fixing even without -ZizmorFix
+        $zizmorCalls.Clear()
+        $null = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -ZizmorFixMode all -RunZizmor)
+        $zizmorCalls | Should -Contain '--fix=all --collect=workflows,actions .'
+        $zizmorCalls | Should -Contain '--format=json --collect=workflows,actions .'
+
+        # -WhatIf must not run zizmor --fix
+        $zizmorCalls.Clear()
+        $null = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -ZizmorFixMode all -WhatIf)
+        ($zizmorCalls | Where-Object { $_ -like '--fix=*' }).Count | Should -Be 0
+    }
 }

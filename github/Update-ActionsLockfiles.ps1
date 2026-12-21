@@ -22,7 +22,8 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      `workflow_call` reusable workflows), inspecting called local/remote reusable workflows
      via `gh api` to merge their required scopes, inferring common action scopes, and
      flagging unresolvable templates or `GITHUB_TOKEN`/`gh`/`git push` usage for review.
-  4. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
+  4. With -ZizmorFix (or -ZizmorFixMode safe|unsafe-only|all), runs `zizmor --fix=<mode>`
+     before locking (default mode: `safe`; specifying `-ZizmorFixMode` enables fixing).
   5. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
      semver tags like @v7.0.1 unless -NoNarrow or -UnpinToMajor is set, and writing
      .github/workflows/actions.lock), then verifies with `gh actions-lock --verify --no-interactive`.
@@ -38,7 +39,7 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -RunZizmor
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -ZizmorFix -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -ZizmorFixMode all -RunZizmor
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -60,10 +61,14 @@ param(
 
     [switch] $RunZizmor,
 
-    [switch] $ZizmorFix
+    [switch] $ZizmorFix,
+
+    [ValidateSet('safe', 'unsafe-only', 'all')]
+    [string] $ZizmorFixMode = 'safe'
 )
 
 $ErrorActionPreference = 'Stop'
+$script:EnableZizmorFix = $ZizmorFix.IsPresent -or $PSBoundParameters.ContainsKey('ZizmorFixMode')
 
 # Matches workflow `uses:` lines referencing a semver tag like @v6, @v7.0.1, or @7.0.1.
 $script:UsesTagRegex = [regex]::new(
@@ -92,7 +97,7 @@ function Assert-Prerequisites {
     if ($LASTEXITCODE -ne 0 -or -not ($extensions -match '\bactions-lock\b')) {
         throw 'GitHub CLI extension `gh actions-lock` is required. Install with: gh extension install github/gh-actions-lock'
     }
-    if (($RunZizmor -or $ZizmorFix) -and -not (Get-Command zizmor -ErrorAction SilentlyContinue)) {
+    if (($RunZizmor -or $script:EnableZizmorFix) -and -not (Get-Command zizmor -ErrorAction SilentlyContinue)) {
         throw 'zizmor is not installed or not on PATH. Install with: winget install --id zizmor.zizmor -e (or pipx/cargo install zizmor).'
     }
 }
@@ -897,12 +902,12 @@ function Invoke-RepoUpdate {
 
     Push-Location -LiteralPath $RepoDir.FullName
     try {
-        if ($ZizmorFix -and -not $whatIfMode -and $PSCmdlet.ShouldProcess($RepoDir.Name, 'Run zizmor --fix=safe')) {
-            zizmor --fix=safe --collect=workflows,actions . 2>&1 | Out-Null
+        if ($script:EnableZizmorFix -and -not $whatIfMode -and $PSCmdlet.ShouldProcess($RepoDir.Name, "Run zizmor --fix=$ZizmorFixMode")) {
+            zizmor "--fix=$ZizmorFixMode" '--collect=workflows,actions' . 2>&1 | Out-Null
         }
 
         if ($whatIfMode) {
-            $lockJson = gh actions-lock --no-fix --no-interactive --json=valid,findings 2>$null
+            $lockJson = gh actions-lock --no-fix --no-interactive '--json=valid,findings' 2>$null
             if ($lockJson) {
                 $parsed = $lockJson | ConvertFrom-Json -ErrorAction SilentlyContinue
                 $lockValid = $parsed.valid
@@ -925,7 +930,7 @@ function Invoke-RepoUpdate {
         }
 
         if ($RunZizmor) {
-            $zOut = zizmor --format=json --collect=workflows,actions . 2>$null
+            $zOut = zizmor --format=json '--collect=workflows,actions' . 2>$null
             if ($zOut) {
                 try {
                     $zizmorFindings = @($zOut | ConvertFrom-Json).Count
