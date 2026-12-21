@@ -81,6 +81,41 @@ BeforeAll {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
             return $null
         }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/example-org/workflow-templates/contents/.github/workflows/reusable.yaml?ref=reusable%2Fv1') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'name: Reusable',
+                'on: workflow_call',
+                'jobs:',
+                '  plan:',
+                '    permissions:',
+                '      contents: read # checkout',
+                '      id-token: write',
+                '    runs-on: ubuntu-latest',
+                '  comment:',
+                '    permissions:',
+                '      contents: write',
+                '      pull-requests: write',
+                '    runs-on: ubuntu-latest'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/example-org/workflow-templates/contents/.github/workflows/unscoped-scan.yaml?ref=v1') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'name: Unscoped Scan',
+                'on: workflow_call',
+                'jobs:',
+                '  scan:',
+                '    runs-on: ubuntu-latest',
+                '    steps:',
+                '      - uses: actions/checkout@v7',
+                '      - uses: github/codeql-action/upload-sarif@v4'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -like 'repos/*/contents/.github/workflows/*') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
+            return $null
+        }
         if ($args[0] -eq 'actions-lock') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             if ('--no-fix' -in $args) {
@@ -233,6 +268,51 @@ jobs:
       - run: echo hi
 "@
 
+        Set-Content -Path (Join-Path $wfDir 'local-scoped.yml') -Value @"
+name: Local Scoped Reusable
+on:
+  workflow_call:
+permissions:
+  packages: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'call-only.yml') -Value @"
+name: Call Scoped Reusable
+on: push
+jobs:
+  plan:
+    uses: example-org/workflow-templates/.github/workflows/reusable.yaml@reusable/v1
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'call-unscoped.yml') -Value @"
+name: Call Unscoped Reusable
+on: push
+jobs:
+  scan:
+    uses: example-org/workflow-templates/.github/workflows/unscoped-scan.yaml@v1
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'call-local.yml') -Value @"
+name: Call Local Reusable
+on: push
+jobs:
+  local:
+    uses: ./.github/workflows/local-scoped.yml
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'call-missing.yml') -Value @"
+name: Call Missing Reusable
+on: push
+jobs:
+  missing:
+    uses: private-org/other-repo/.github/workflows/missing.yaml@v1
+"@
+
         Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
         git -C $dir init --quiet
         git -C $dir config user.email test@example.com
@@ -243,14 +323,29 @@ jobs:
         $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -AddMissingPermissions -WarningAction SilentlyContinue)
 
         $results.Count | Should -Be 1
-        $results[0].PermissionsAdded | Should -Be 2
-        $results[0].PermissionsReview | Should -Be 'ci.yml'
+        $results[0].PermissionsAdded | Should -Be 6
+        # call-only.yml and call-local.yml resolved cleanly from explicit permissions (no review needed);
+        # ci.yml has 2 jobs with write scope; call-unscoped.yml inferred from actions; call-missing.yml could not be fetched.
+        ($results[0].PermissionsReview -split ', ' | Sort-Object) | Should -Be @('call-missing.yml', 'call-unscoped.yml', 'ci.yml')
 
         $webhook = Get-Content -Raw (Join-Path $wfDir 'webhook.yml')
         $webhook | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
 
+        # ci.yml merges actions + reusable.yaml (contents: read upgraded to write, id-token: write, pull-requests: write)
         $ci = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
-        $ci | Should -Match '(?m)^permissions:\r?\n  contents: read\r?\n  id-token: write\r?\n\r?\njobs:'
+        $ci | Should -Match '(?m)^permissions:\r?\n  contents: write\r?\n  id-token: write\r?\n  pull-requests: write\r?\n\r?\njobs:'
+
+        $callOnly = Get-Content -Raw (Join-Path $wfDir 'call-only.yml')
+        $callOnly | Should -Match '(?m)^permissions:\r?\n  contents: write\r?\n  id-token: write\r?\n  pull-requests: write\r?\n\r?\njobs:'
+
+        $callUnscoped = Get-Content -Raw (Join-Path $wfDir 'call-unscoped.yml')
+        $callUnscoped | Should -Match '(?m)^permissions:\r?\n  contents: read\r?\n  actions: read\r?\n  security-events: write\r?\n\r?\njobs:'
+
+        $callLocal = Get-Content -Raw (Join-Path $wfDir 'call-local.yml')
+        $callLocal | Should -Match '(?m)^permissions:\r?\n  packages: read\r?\n\r?\njobs:'
+
+        $callMissing = Get-Content -Raw (Join-Path $wfDir 'call-missing.yml')
+        $callMissing | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
 
         $alreadyTop = Get-Content -Raw (Join-Path $wfDir 'already-top.yml')
         ([regex]::Matches($alreadyTop, '(?m)^permissions:')).Count | Should -Be 1

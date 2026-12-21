@@ -19,8 +19,9 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      so workflows stay on readable tags while commit SHAs live in actions.lock.
   3. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
      missing both workflow-level and full job-level permissions (skipping pure
-     `workflow_call` reusable workflows), inferring common minimal scopes and flagging
-     workflows that call reusable workflows or use `GITHUB_TOKEN`/`gh`/`git push` for review.
+     `workflow_call` reusable workflows), inspecting called local/remote reusable workflows
+     via `gh api` to merge their required scopes, inferring common action scopes, and
+     flagging unresolvable templates or `GITHUB_TOKEN`/`gh`/`git push` usage for review.
   4. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
   5. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
      semver tags like @v7.0.1 unless -NoNarrow or -UnpinToMajor is set, and writing
@@ -78,6 +79,7 @@ $script:LatestMajorCache = @{}
 $script:RepoTagsCache = @{}
 $script:MissingTagCache = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $script:MaintainedMajorCache = @{}
+$script:ReusableWorkflowCache = @{}
 
 function Assert-Prerequisites {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -471,6 +473,265 @@ function Get-WorkflowJobPermissionsInfo {
     }
 }
 
+function Merge-WorkflowPermissions {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Specialized.OrderedDictionary] $Target,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IDictionary] $Source
+    )
+
+    $rank = @{ 'none' = 0; 'read' = 1; 'write' = 2 }
+    foreach ($key in $Source.Keys) {
+        $incoming = ([string]$Source[$key]).ToLowerInvariant()
+        if (-not $rank.ContainsKey($incoming) -or $incoming -eq 'none') { continue }
+
+        if (-not $Target.Contains($key)) {
+            $Target[$key] = $incoming
+        }
+        else {
+            $existing = ([string]$Target[$key]).ToLowerInvariant()
+            if ($rank[$incoming] -gt ($rank[$existing] ?? 0)) {
+                $Target[$key] = $incoming
+            }
+        }
+    }
+}
+
+function Get-InferredPermissionsFromActions {
+    param([Parameter(Mandatory)][string] $Content)
+
+    $perms = [ordered]@{}
+    if ($Content -match '(?i)uses:\s*[''"]?actions/checkout@') {
+        $perms['contents'] = 'read'
+    }
+    if ($Content -match '(?i)uses:\s*[''"]?(azure/login|aws-actions/configure-aws-credentials|google-github-actions/auth)@' -or
+        $Content -match '(?im)^\s*ARM_USE_OIDC\s*:\s*[''"]?true\b') {
+        $perms['id-token'] = 'write'
+    }
+    if ($Content -match '(?i)uses:\s*[''"]?github/codeql-action/(analyze|upload-sarif)@') {
+        if (-not $perms.Contains('contents')) { $perms['contents'] = 'read' }
+        $perms['actions'] = 'read'
+        $perms['security-events'] = 'write'
+    }
+    if ($Content -match '(?i)uses:\s*[''"]?actions/attest-build-provenance@') {
+        $perms['id-token'] = 'write'
+        $perms['attestations'] = 'write'
+    }
+    if ($Content -match '(?i)uses:\s*[''"]?peter-evans/create-pull-request@') {
+        $perms['contents'] = 'write'
+        $perms['pull-requests'] = 'write'
+    }
+    if ($Content -match '(?i)uses:\s*[''"]?actions/deploy-pages@') {
+        $perms['pages'] = 'write'
+        $perms['id-token'] = 'write'
+    }
+
+    return $perms
+}
+
+function Get-DeclaredPermissionsFromYaml {
+    param([Parameter(Mandatory)][string] $Content)
+
+    $validScopes = 'actions|artifact-metadata|attestations|checks|contents|deployments|discussions|id-token|issues|models|packages|pages|pull-requests|repository-projects|security-events|statuses'
+    $scopes = [ordered]@{}
+    $hasDeclared = $false
+    $special = $null
+
+    $lines = $Content -split '\r?\n'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        # Match top-level (indent 0) or job-level (typically 4 spaces) `permissions:` keys.
+        if ($line -notmatch '^(?<indent>[ \t]{0,6})permissions\s*:\s*(?<val>.*)$') { continue }
+
+        $permIndent = $Matches['indent'].Length
+        $val = ($Matches['val'] -replace '\s+#.*$', '').Trim()
+
+        if ($val -eq '{}') {
+            $hasDeclared = $true
+            continue
+        }
+        if ($val -in @('read-all', 'write-all')) {
+            $hasDeclared = $true
+            if ($val -eq 'write-all' -or $null -eq $special) { $special = $val }
+            continue
+        }
+        if ($val -match '^\{(?<inner>[^}]*)\}$') {
+            $hasDeclared = $true
+            foreach ($pair in ($Matches['inner'] -split ',')) {
+                if ($pair -match "^\s*(?<scope>$validScopes)\s*:\s*(?<level>read|write|none)\s*$") {
+                    Merge-WorkflowPermissions -Target $scopes -Source @{ $Matches['scope'].ToLowerInvariant() = $Matches['level'].ToLowerInvariant() }
+                }
+            }
+            continue
+        }
+        if ($val -ne '') { continue }
+
+        # Block mapping: consume subsequent indented scope entries.
+        $foundEntries = $false
+        $j = $i + 1
+        while ($j -lt $lines.Count) {
+            $sub = $lines[$j]
+            if ($sub -match '^\s*$' -or $sub -match '^\s*#') {
+                $j++
+                continue
+            }
+            $subIndent = ([regex]::Match($sub, '^[ \t]*')).Length
+            if ($subIndent -le $permIndent) { break }
+
+            $cleanSub = ($sub -replace '\s+#.*$', '').Trim()
+            if ($cleanSub -match "^(?<scope>$validScopes)\s*:\s*(?<level>read|write|none)$") {
+                $foundEntries = $true
+                Merge-WorkflowPermissions -Target $scopes -Source @{ $Matches['scope'].ToLowerInvariant() = $Matches['level'].ToLowerInvariant() }
+            }
+            $j++
+        }
+
+        if ($foundEntries) {
+            $hasDeclared = $true
+            $i = $j - 1
+        }
+    }
+
+    return [pscustomobject]@{
+        HasDeclared = $hasDeclared
+        Scopes      = $scopes
+        Special     = $special
+    }
+}
+
+function Get-RemoteWorkflowContent {
+    param(
+        [Parameter(Mandatory)][string] $RepoSlug,
+        [Parameter(Mandatory)][string] $WorkflowPath,
+        [Parameter(Mandatory)][string] $Ref
+    )
+
+    $cacheKey = "$($RepoSlug.ToLowerInvariant())/$WorkflowPath@$Ref"
+    if ($script:ReusableWorkflowCache.ContainsKey($cacheKey)) {
+        return $script:ReusableWorkflowCache[$cacheKey]
+    }
+
+    $escapedRef = [uri]::EscapeDataString($Ref)
+    $rawLines = gh api "repos/$RepoSlug/contents/${WorkflowPath}?ref=$escapedRef" -H 'Accept: application/vnd.github.raw+json' 2>$null
+    $content = if ($LASTEXITCODE -eq 0 -and $null -ne $rawLines) {
+        (@($rawLines) -join "`n")
+    }
+    else {
+        $null
+    }
+
+    $script:ReusableWorkflowCache[$cacheKey] = $content
+    return $content
+}
+
+function Resolve-ReusableWorkflowPermissions {
+    param(
+        [Parameter(Mandatory)][string] $Content,
+        [string] $LocalRepoPath,
+        [string] $RemoteRepoSlug,
+        [string] $RemoteRef,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Specialized.OrderedDictionary] $TargetPerms,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]] $ReviewReasons,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]] $Visited,
+        [int] $Depth = 0
+    )
+
+    if ($Depth -ge 4) { return }
+
+    $calls = [System.Collections.Generic.List[pscustomobject]]::new()
+
+    # Remote reusable workflow calls: uses: owner/repo/.github/workflows/file.yaml@ref
+    foreach ($m in [regex]::Matches($Content, '(?m)^[ \t]*uses:[ \t]*[''"]?(?<slug>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?<path>\.github/workflows/[^\s@''"#]+\.ya?ml)@(?<ref>[^\s''"#]+)[''"]?')) {
+        $calls.Add([pscustomobject]@{
+            Kind = 'Remote'
+            Slug = $m.Groups['slug'].Value
+            Path = $m.Groups['path'].Value
+            Ref  = $m.Groups['ref'].Value
+        })
+    }
+
+    # Local/self reusable workflow calls: uses: ./.github/workflows/file.yaml or $/.github/workflows/file.yaml
+    foreach ($m in [regex]::Matches($Content, '(?m)^[ \t]*uses:[ \t]*[''"]?(?:\.|\$)/(?<path>\.github/workflows/[^\s@''"#]+\.ya?ml)[''"]?')) {
+        $calls.Add([pscustomobject]@{
+            Kind = 'Local'
+            Slug = $RemoteRepoSlug
+            Path = $m.Groups['path'].Value
+            Ref  = $RemoteRef
+        })
+    }
+
+    foreach ($call in $calls) {
+        $childContent = $null
+        $childLocalPath = $null
+        $childRemoteSlug = $null
+        $childRemoteRef = $null
+
+        if ($call.Kind -eq 'Remote') {
+            $displayRef = "$($call.Slug)/$($call.Path)@$($call.Ref)"
+            $visitKey = "remote:$($displayRef.ToLowerInvariant())"
+            if (-not $Visited.Add($visitKey)) { continue }
+
+            $childContent = Get-RemoteWorkflowContent -RepoSlug $call.Slug -WorkflowPath $call.Path -Ref $call.Ref
+            $childRemoteSlug = $call.Slug
+            $childRemoteRef = $call.Ref
+        }
+        elseif ($RemoteRepoSlug -and $RemoteRef) {
+            # Local call inside a remote reusable workflow resolves in that remote repo at the same ref.
+            $displayRef = "$RemoteRepoSlug/$($call.Path)@$RemoteRef"
+            $visitKey = "remote:$($displayRef.ToLowerInvariant())"
+            if (-not $Visited.Add($visitKey)) { continue }
+
+            $childContent = Get-RemoteWorkflowContent -RepoSlug $RemoteRepoSlug -WorkflowPath $call.Path -Ref $RemoteRef
+            $childRemoteSlug = $RemoteRepoSlug
+            $childRemoteRef = $RemoteRef
+        }
+        elseif ($LocalRepoPath) {
+            $displayRef = "./$($call.Path)"
+            $fullPath = Join-Path $LocalRepoPath ($call.Path -replace '/', [IO.Path]::DirectorySeparatorChar)
+            $visitKey = "local:$($fullPath.ToLowerInvariant())"
+            if (-not $Visited.Add($visitKey)) { continue }
+
+            if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
+                $childContent = [IO.File]::ReadAllText($fullPath)
+            }
+            $childLocalPath = $LocalRepoPath
+        }
+        else {
+            continue
+        }
+
+        if ($null -eq $childContent) {
+            $ReviewReasons.Add("could not inspect reusable workflow $displayRef")
+            continue
+        }
+
+        $declared = Get-DeclaredPermissionsFromYaml -Content $childContent
+        if ($declared.Special) {
+            $ReviewReasons.Add("reusable workflow $displayRef uses $($declared.Special)")
+        }
+        Merge-WorkflowPermissions -Target $TargetPerms -Source $declared.Scopes
+
+        # Follow nested reusable workflow calls before deciding whether to fall back to action inference.
+        $countBefore = $TargetPerms.Count
+        Resolve-ReusableWorkflowPermissions `
+            -Content $childContent `
+            -LocalRepoPath $childLocalPath `
+            -RemoteRepoSlug $childRemoteSlug `
+            -RemoteRef $childRemoteRef `
+            -TargetPerms $TargetPerms `
+            -ReviewReasons $ReviewReasons `
+            -Visited $Visited `
+            -Depth ($Depth + 1)
+
+        if (-not $declared.HasDeclared) {
+            $inferredChild = Get-InferredPermissionsFromActions -Content $childContent
+            Merge-WorkflowPermissions -Target $TargetPerms -Source $inferredChild
+            if ($TargetPerms.Count -eq $countBefore -or $inferredChild.Count -gt 0) {
+                $ReviewReasons.Add("reusable workflow $displayRef has no explicit permissions (inferred from actions)")
+            }
+        }
+    }
+}
+
 function Add-MissingWorkflowPermissions {
     param(
         [Parameter(Mandatory)][string] $RepoPath,
@@ -494,35 +755,18 @@ function Add-MissingWorkflowPermissions {
         $jobInfo = Get-WorkflowJobPermissionsInfo -Content $content
         if ($jobInfo.AllJobsHavePermissions) { continue }
 
-        $perms = [ordered]@{}
-        if ($content -match '(?i)uses:\s*[''"]?actions/checkout@') {
-            $perms['contents'] = 'read'
-        }
-        if ($content -match '(?i)uses:\s*[''"]?(azure/login|aws-actions/configure-aws-credentials|google-github-actions/auth)@') {
-            $perms['id-token'] = 'write'
-        }
-        if ($content -match '(?i)uses:\s*[''"]?github/codeql-action/(analyze|upload-sarif)@') {
-            if (-not $perms.Contains('contents')) { $perms['contents'] = 'read' }
-            $perms['actions'] = 'read'
-            $perms['security-events'] = 'write'
-        }
-        if ($content -match '(?i)uses:\s*[''"]?actions/attest-build-provenance@') {
-            $perms['id-token'] = 'write'
-            $perms['attestations'] = 'write'
-        }
-        if ($content -match '(?i)uses:\s*[''"]?peter-evans/create-pull-request@') {
-            $perms['contents'] = 'write'
-            $perms['pull-requests'] = 'write'
-        }
-        if ($content -match '(?i)uses:\s*[''"]?actions/deploy-pages@') {
-            $perms['pages'] = 'write'
-            $perms['id-token'] = 'write'
-        }
-
+        $perms = Get-InferredPermissionsFromActions -Content $content
         $reviewReasons = [System.Collections.Generic.List[string]]::new()
-        if ($content -match '(?i)uses:\s*[''"]?[^''"\r\n]+/\.github/workflows/') {
-            $reviewReasons.Add('calls reusable workflow')
-        }
+
+        $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $null = $visited.Add("local:$($file.FullName.ToLowerInvariant())")
+        Resolve-ReusableWorkflowPermissions `
+            -Content $content `
+            -LocalRepoPath $RepoPath `
+            -TargetPerms $perms `
+            -ReviewReasons $reviewReasons `
+            -Visited $visited
+
         if ($content -match '(?i)\b(GITHUB_TOKEN|github\.token)\b') {
             $reviewReasons.Add('uses GITHUB_TOKEN')
         }
