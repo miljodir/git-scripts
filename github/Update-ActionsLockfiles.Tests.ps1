@@ -8,17 +8,22 @@ BeforeAll {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             return 'gh actions-lock	github/gh-actions-lock	v0.4.1'
         }
-        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/actions/checkout/releases/latest') {
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/actions/checkout/releases?per_page=100') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
-            return 'v7.0.1'
+            return @('v7.0.1', 'v6.0.0')
         }
-        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/github/codeql-action/releases/latest') {
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/azure/login/releases?per_page=100') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
-            return 'v4.39.3'
+            # Backport patch v2.3.2 published after v3.1.1 (would fool /releases/latest)
+            return @('v2.3.2', 'v3.1.1', 'v3.0.0', 'v4.0.0-rc.1')
         }
-        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/tag-only/releases/latest') {
-            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
-            return $null
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/github/codeql-action/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v4.39.3', 'v3.30.0')
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/tag-only/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @()
         }
         if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/tag-only/tags?per_page=100') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
@@ -64,6 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: azure/login@v2.3.2
       - uses: github/codeql-action/init@v3 # keep comment
       - uses: someorg/tag-only@v1.2.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -93,11 +99,12 @@ jobs:
 
         $wl = $results | Where-Object Repository -eq 'wl-app'
         $wl.Status | Should -Be 'Updated'
-        $wl.Bumps | Should -Be 3
+        $wl.Bumps | Should -Be 4
         $wl.LockfileValid | Should -BeTrue
 
         $updated = Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')
         $updated | Should -Match 'actions/checkout@v7'
+        $updated | Should -Match 'azure/login@v3'
         $updated | Should -Match 'github/codeql-action/init@v4 # keep comment'
         $updated | Should -Match 'someorg/tag-only@v2'
         $updated | Should -Match 'reusable\.yaml@reusable/v1'
@@ -107,8 +114,8 @@ jobs:
 
         Test-Path (Join-Path $script:root 'wl-app\.github\workflows\actions.lock') | Should -BeTrue
 
-        # Latest-release API should have been cached across wl-app and terraform-mod
-        ($stub.calls | Where-Object { $_ -eq 'api repos/actions/checkout/releases/latest --jq .tag_name' }).Count | Should -Be 1
+        # Releases API should have been cached across wl-app and terraform-mod
+        ($stub.calls | Where-Object { $_ -like 'api repos/actions/checkout/releases?per_page=100*' }).Count | Should -Be 1
     }
 
     It 'writes nothing in -WhatIf mode' {
@@ -117,7 +124,7 @@ jobs:
 
         $results.Count | Should -Be 1
         $results[0].Status | Should -Be 'WhatIf'
-        $results[0].Bumps | Should -Be 3
+        $results[0].Bumps | Should -Be 4
         (Get-Content -Raw (Join-Path $script:root 'wl-app\.github\workflows\ci.yml')) | Should -Be $before
         Test-Path (Join-Path $script:root 'wl-app\.github\workflows\actions.lock') | Should -BeFalse
     }

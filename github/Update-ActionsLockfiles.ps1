@@ -83,16 +83,23 @@ function Get-LatestStableMajorVersion {
 
     $major = $null
 
-    # Prefer the latest non-draft, non-prerelease GitHub Release tag.
-    $latestTag = gh api "repos/$RepoSlug/releases/latest" --jq '.tag_name' 2>$null
-    if ($LASTEXITCODE -eq 0 -and $latestTag -match '^v(\d+)(?:\.\d+){0,2}$') {
-        $major = [int]$Matches[1]
+    # Inspect recent non-draft, non-prerelease GitHub Releases and pick the highest semver major.
+    # Avoid /releases/latest because a backport patch (e.g. v2.3.2 published after v3.1.1) becomes "latest".
+    $releaseTags = gh api "repos/$RepoSlug/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $releaseTags) {
+        $majors = foreach ($t in @($releaseTags)) {
+            if ($t -match '^v(\d+)(?:\.\d+){0,2}$') { [int]$Matches[1] }
+        }
+        if ($majors) {
+            $major = ($majors | Measure-Object -Maximum).Maximum
+        }
     }
-    else {
+
+    if ($null -eq $major) {
         # Fallback for action repos that publish tags without GitHub Releases.
         $tags = gh api "repos/$RepoSlug/tags?per_page=100" --jq '.[].name' 2>$null
         if ($LASTEXITCODE -eq 0 -and $tags) {
-            $majors = foreach ($t in $tags) {
+            $majors = foreach ($t in @($tags)) {
                 if ($t -match '^v(\d+)(?:\.\d+){0,2}$') { [int]$Matches[1] }
             }
             if ($majors) {
