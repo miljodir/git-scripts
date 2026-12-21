@@ -12,8 +12,11 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      Reusable workflows, local/self-repo actions (./, $/), docker:// images, branch refs,
      and full commit SHAs are left untouched.
   2. With -UnpinToMajor, rewrites specific minor/patch action refs (e.g. actions/checkout@v7.0.1
-     or @7.0.1 -> @v7) to their floating major tag when that major tag exists upstream, and
-     automatically passes --no-narrow to `gh actions-lock` so the workflow stays on the major tag.
+     or @7.0.1 -> @v7) and inline SHA pins with semver tag comments (e.g. @<sha> # v4.0.1 -> @v4)
+     to their actively maintained floating major tag (verifying the major tag points to the
+     latest semver release in that major, or falling back to the exact verified tag for SHA pins
+     when no maintained major tag exists). Automatically passes --no-narrow to `gh actions-lock`
+     so workflows stay on readable tags while commit SHAs live in actions.lock.
   3. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
      missing both workflow-level and full job-level permissions (skipping pure
      `workflow_call` reusable workflows), inferring common minimal scopes and flagging
@@ -66,8 +69,15 @@ $script:UsesTagRegex = [regex]::new(
     '(?m)^(?<prefix>[ \t]*(?:-[ \t]*)?uses:[ \t]*(?<quote>[''"]?))(?<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@(?<ref>(?:v(?<major>\d+)(?:\.\d+){0,2}|(?<major>\d+)\.\d+(?:\.\d+)?))(?<suffix>\k<quote>(?:[ \t]+#[^\r\n]*)?)(?=\r?$)'
 )
 
+# Matches workflow `uses:` lines pinned to a 40-char commit SHA with a semver tag comment like `# v4.0.1` or `# v4`.
+$script:UsesShaCommentRegex = [regex]::new(
+    '(?m)^(?<prefix>[ \t]*(?:-[ \t]*)?uses:[ \t]*(?<quote>[''"]?))(?<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@(?<sha>[0-9a-fA-F]{40})\k<quote>[ \t]+#[ \t]*(?<commentTag>v?(?<major>\d+)(?:\.\d+){0,2})(?<rest>[ \t]+[^\r\n]*)?(?=\r?$)'
+)
+
 $script:LatestMajorCache = @{}
-$script:TagExistsCache = @{}
+$script:RepoTagsCache = @{}
+$script:MissingTagCache = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:MaintainedMajorCache = @{}
 
 function Assert-Prerequisites {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -175,29 +185,108 @@ function Update-WorkflowMajorVersions {
     return $bumps.ToArray()
 }
 
-function Test-ActionTagExists {
+function Get-RepoTagMap {
+    param([Parameter(Mandatory)][string] $RepoSlug)
+
+    $key = $RepoSlug.ToLowerInvariant()
+    if ($script:RepoTagsCache.ContainsKey($key)) {
+        return $script:RepoTagsCache[$key]
+    }
+
+    $map = @{}
+    $lines = gh api "repos/$RepoSlug/tags?per_page=100" --jq '.[] | "\(.name) \(.commit.sha)"' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $lines) {
+        foreach ($line in @($lines)) {
+            $parts = $line -split ' ', 2
+            if ($parts.Count -eq 2 -and $parts[0] -and $parts[1]) {
+                $map[$parts[0]] = $parts[1]
+            }
+        }
+    }
+
+    $script:RepoTagsCache[$key] = $map
+    return $map
+}
+
+function Get-ActionTagCommitSha {
     param(
         [Parameter(Mandatory)][string] $RepoSlug,
         [Parameter(Mandatory)][string] $TagName
     )
 
-    $key = "$($RepoSlug.ToLowerInvariant())@$TagName"
-    if ($script:TagExistsCache.ContainsKey($key)) {
-        return $script:TagExistsCache[$key]
+    $tagMap = Get-RepoTagMap -RepoSlug $RepoSlug
+    if ($tagMap.ContainsKey($TagName)) {
+        return $tagMap[$TagName]
     }
 
-    # Check exact tag ref (git/ref returns an array on prefix match, so require an object matching refs/tags/<TagName>).
-    $ref = gh api "repos/$RepoSlug/git/ref/tags/$TagName" --jq 'if type == "object" then .ref else empty end' 2>$null
-    $exists = ($LASTEXITCODE -eq 0 -and $ref -eq "refs/tags/$TagName")
+    $missKey = "$($RepoSlug.ToLowerInvariant())@$TagName"
+    if ($script:MissingTagCache.Contains($missKey)) {
+        return $null
+    }
 
-    $script:TagExistsCache[$key] = $exists
-    return $exists
+    # Fallback for repos with >100 tags where a floating major tag may not be in the first page.
+    $ref = gh api "repos/$RepoSlug/git/ref/tags/$TagName" --jq 'if type == "object" then .ref else empty end' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $ref -eq "refs/tags/$TagName") {
+        $sha = gh api "repos/$RepoSlug/commits/$TagName" --jq '.sha' 2>$null
+        if ($LASTEXITCODE -eq 0 -and $sha -match '^[0-9a-fA-F]{40}$') {
+            $tagMap[$TagName] = $sha
+            return $sha
+        }
+    }
+
+    [void]$script:MissingTagCache.Add($missKey)
+    return $null
+}
+
+function Resolve-MaintainedMajorTag {
+    param(
+        [Parameter(Mandatory)][string] $RepoSlug,
+        [Parameter(Mandatory)][int] $Major
+    )
+
+    # Never collapse v0.x.y releases into a floating v0 tag.
+    if ($Major -le 0) { return $null }
+
+    $cacheKey = "$($RepoSlug.ToLowerInvariant())@$Major"
+    if ($script:MaintainedMajorCache.ContainsKey($cacheKey)) {
+        return $script:MaintainedMajorCache[$cacheKey]
+    }
+
+    $tagMap = Get-RepoTagMap -RepoSlug $RepoSlug
+    $latestVer = $null
+    $latestSha = $null
+    foreach ($tagName in $tagMap.Keys) {
+        if ($tagName -match "^v?$Major\.(\d+)(?:\.(\d+))?$") {
+            $minor = [int]$Matches[1]
+            $patch = if ($Matches[2]) { [int]$Matches[2] } else { 0 }
+            $ver = [version]::new($Major, $minor, $patch)
+            if ($null -eq $latestVer -or $ver -gt $latestVer) {
+                $latestVer = $ver
+                $latestSha = $tagMap[$tagName]
+            }
+        }
+    }
+
+    $resolved = $null
+    foreach ($candidate in @("v$Major", "$Major")) {
+        $majorSha = Get-ActionTagCommitSha -RepoSlug $RepoSlug -TagName $candidate
+        if (-not $majorSha) { continue }
+        # Only treat the major tag as maintained if it points to the latest semver tag in that major (when semver tags exist).
+        if ($null -eq $latestSha -or $majorSha.Equals($latestSha, [StringComparison]::OrdinalIgnoreCase)) {
+            $resolved = $candidate
+            break
+        }
+    }
+
+    $script:MaintainedMajorCache[$cacheKey] = $resolved
+    return $resolved
 }
 
 function Update-WorkflowToMajorRefs {
     param(
         [Parameter(Mandatory)][string] $RepoPath,
         [switch] $WhatIfMode,
+        [switch] $AllowMajorBump,
         [System.Collections.Generic.HashSet[string]] $AlreadyBumped
     )
 
@@ -210,6 +299,7 @@ function Update-WorkflowToMajorRefs {
     foreach ($file in $files) {
         $content = [IO.File]::ReadAllText($file.FullName)
 
+        # 1. Unpin specific semver tags (e.g. @v7.0.1 or @7.0.1 -> @v7) when a maintained major tag exists.
         $updated = $script:UsesTagRegex.Replace($content, {
             param($m)
             $action = $m.Groups['action'].Value
@@ -228,18 +318,11 @@ function Update-WorkflowToMajorRefs {
 
             $segments = $action.Split('/')
             $repoSlug = "$($segments[0])/$($segments[1])"
-            $major = $m.Groups['major'].Value
+            $major = [int]$m.Groups['major'].Value
 
-            $targetRef = $null
-            foreach ($candidate in @("v$major", "$major")) {
-                if (Test-ActionTagExists -RepoSlug $repoSlug -TagName $candidate) {
-                    $targetRef = $candidate
-                    break
-                }
-            }
-
+            $targetRef = Resolve-MaintainedMajorTag -RepoSlug $repoSlug -Major $major
             if ($null -eq $targetRef) {
-                Write-Warning "$($file.Name): keeping $action@$currentRef (no floating major tag v$major or $major found upstream)."
+                Write-Warning "$($file.Name): keeping $action@$currentRef (no maintained floating major tag v$major found upstream)."
                 return $m.Value
             }
 
@@ -250,6 +333,61 @@ function Update-WorkflowToMajorRefs {
                 To     = $targetRef
             })
             return "$($m.Groups['prefix'].Value)$action@$targetRef$($m.Groups['suffix'].Value)"
+        })
+
+        # 2. Unpin inline 40-char SHA refs with semver tag comments (e.g. @<sha> # v4.0.1 -> @v4 or verified @v4.0.1).
+        $updated = $script:UsesShaCommentRegex.Replace($updated, {
+            param($m)
+            $action = $m.Groups['action'].Value
+            if ($action -match '/\.github/workflows/') {
+                return $m.Value
+            }
+
+            $segments = $action.Split('/')
+            $repoSlug = "$($segments[0])/$($segments[1])"
+            $sha = $m.Groups['sha'].Value
+            $commentTag = $m.Groups['commentTag'].Value
+            $commentMajor = [int]$m.Groups['major'].Value
+
+            $targetMajor = $commentMajor
+            if ($AllowMajorBump) {
+                $latestMajor = Get-LatestStableMajorVersion -RepoSlug $repoSlug
+                if ($null -ne $latestMajor -and $latestMajor -gt $targetMajor) {
+                    $targetMajor = $latestMajor
+                }
+            }
+
+            $targetRef = Resolve-MaintainedMajorTag -RepoSlug $repoSlug -Major $targetMajor
+
+            # Fallback: if no maintained floating major tag exists, switch to the exact tag from the comment
+            # ONLY when that tag points to the exact same commit SHA.
+            if ($null -eq $targetRef) {
+                $exactCandidates = @($commentTag, "v$($commentTag.TrimStart('v'))") | Select-Object -Unique
+                foreach ($exact in $exactCandidates) {
+                    $exactSha = Get-ActionTagCommitSha -RepoSlug $repoSlug -TagName $exact
+                    if ($exactSha -and $exactSha.Equals($sha, [StringComparison]::OrdinalIgnoreCase)) {
+                        $targetRef = $exact
+                        break
+                    }
+                }
+            }
+
+            if ($null -eq $targetRef) {
+                Write-Warning "$($file.Name): keeping inline SHA for $action@$sha (# $commentTag does not resolve to a maintained major tag or matching release tag)."
+                return $m.Value
+            }
+
+            $unpinned.Add([pscustomobject]@{
+                File   = $file.Name
+                Action = $action
+                From   = "$sha ($commentTag)"
+                To     = $targetRef
+            })
+
+            $quote = $m.Groups['quote'].Value
+            $rest = $m.Groups['rest'].Value.Trim()
+            $trailingComment = if ($rest) { " # $rest" } else { '' }
+            return "$($m.Groups['prefix'].Value)$action@$targetRef$quote$trailingComment"
         })
 
         if ($updated -ne $content -and -not $WhatIfMode) {
@@ -501,7 +639,7 @@ function Invoke-RepoUpdate {
     if ($UnpinToMajor) {
         $bumpedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($b in $bumps) { [void]$bumpedSet.Add("$($b.File)|$($b.Action)|$($b.From)") }
-        $unpinned = @(Update-WorkflowToMajorRefs -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode -AlreadyBumped:$bumpedSet)
+        $unpinned = @(Update-WorkflowToMajorRefs -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode -AllowMajorBump:(-not $SkipMajorBump) -AlreadyBumped:$bumpedSet)
     }
 
     $permChanges = @()
