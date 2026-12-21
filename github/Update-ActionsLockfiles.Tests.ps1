@@ -29,6 +29,58 @@ BeforeAll {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             return @('v1.0.0', 'v2.3.0', 'v3.0.0-beta.1')
         }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/no-major-tag/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v1.2.3')
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/hashicorp/setup-terraform/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v4.0.1', 'v4.0.0')
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/azure/use-kubelogin/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v1.3', 'v1.2')
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/actions/checkout/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'v7.0.1 3d3c42e5aac5ba805825da76410c181273ba90b1',
+                'v7 3d3c42e5aac5ba805825da76410c181273ba90b1'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/azure/login/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'v3.1.1 dd104cccd42cbd608de2c6d3d0c5822097a29b4e',
+                'v3 dd104cccd42cbd608de2c6d3d0c5822097a29b4e'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/hashicorp/setup-terraform/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'v4.0.1 dfe3c3f87815947d99a8997f908cb6525fc44e9e',
+                'v4 dfe3c3f87815947d99a8997f908cb6525fc44e9e'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/azure/use-kubelogin/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            # Stale v1 points to older v1.2 commit, not v1.3
+            return @(
+                'v1.3 0ce7c36141aa27d4934872cf00b0120804c98a29',
+                'v1 76597ae0fcbaace21b05e13a2cbf8daee2c6e820'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/no-major-tag/tags?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @(
+                'v1.2.3 1111111111111111111111111111111111111111',
+                'v0.36.0 2222222222222222222222222222222222222222'
+            )
+        }
+        if ($args[0] -eq 'api' -and $args[1] -like 'repos/*/git/ref/tags/*') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
+            return $null
+        }
         if ($args[0] -eq 'actions-lock') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             if ('--no-fix' -in $args) {
@@ -208,5 +260,66 @@ jobs:
 
         $reusable = Get-Content -Raw (Join-Path $wfDir 'reusable.yml')
         $reusable | Should -Not -Match '(?m)^permissions:'
+    }
+
+    It 'unpins minor/patch and SHA-with-comment refs to maintained major tags when -UnpinToMajor is set and passes --no-narrow' {
+        $dir = Join-Path $script:root 'wl-app'
+        $wfDir = Join-Path $dir '.github\workflows'
+
+        Set-Content -Path (Join-Path $wfDir 'ci.yml') -Value @"
+name: CI
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@7.0.1
+      - uses: actions/checkout@v7.0.1 # keep comment
+      - uses: azure/login@v3.1.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      - uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+      - uses: someorg/no-major-tag@2222222222222222222222222222222222222222 # v0.36.0
+      - uses: someorg/no-major-tag@v1.2.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: someorg/no-major-tag@3333333333333333333333333333333333333333 # main
+"@
+
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        # Dry run first: writes nothing, reports exact unpin count
+        $before = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
+        $whatIf = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WhatIf -WarningAction SilentlyContinue)
+        $whatIf[0].Unpinned | Should -Be 6
+        (Get-Content -Raw (Join-Path $wfDir 'ci.yml')) | Should -Be $before
+
+        $stub.calls = @()
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WarningAction SilentlyContinue)
+
+        $results.Count | Should -Be 1
+        $results[0].Status | Should -Be 'Updated'
+        $results[0].Unpinned | Should -Be 6
+
+        $updated = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
+        $updated | Should -Match '- uses: actions/checkout@v7\r?\n'
+        $updated | Should -Match '- uses: actions/checkout@v7 # keep comment'
+        $updated | Should -Match '- uses: azure/login@v3\r?\n'
+        $updated | Should -Match '- uses: hashicorp/setup-terraform@v4\r?\n'
+        # Stale v1 on azure/use-kubelogin must NOT downgrade to @v1; falls back to verified @v1.3
+        $updated | Should -Match '- uses: azure/use-kubelogin@v1\.3\r?\n'
+        $updated | Should -Match '- uses: someorg/no-major-tag@v0\.36\.0\r?\n'
+        $updated | Should -Match '- uses: someorg/no-major-tag@v1\.2\.3'
+        # Bare SHA without tag comment and `# main` SHA stay untouched
+        $updated | Should -Match 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        $updated | Should -Match 'someorg/no-major-tag@3333333333333333333333333333333333333333 # main'
+
+        # Must invoke gh actions-lock with --no-narrow so major refs are preserved
+        ($stub.calls | Where-Object { $_ -eq 'actions-lock --no-interactive --no-narrow' }).Count | Should -Be 1
     }
 }
