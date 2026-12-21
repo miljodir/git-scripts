@@ -11,11 +11,15 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      latest stable major version using cached GitHub release/tag lookups.
      Reusable workflows, local/self-repo actions (./, $/), docker:// images, branch refs,
      and full commit SHAs are left untouched.
-  2. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
-  3. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
+  2. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
+     missing both workflow-level and full job-level permissions (skipping pure
+     `workflow_call` reusable workflows), inferring common minimal scopes and flagging
+     workflows that call reusable workflows or use `GITHUB_TOKEN`/`gh`/`git push` for review.
+  3. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
+  4. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
      semver tags like @v7.0.1 and writing .github/workflows/actions.lock), then verifies
      with `gh actions-lock --verify --no-interactive`.
-  4. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
+  5. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
      actions that actions.lock does not yet cover).
 
 Does not clone, commit, push, or create pull requests.
@@ -24,10 +28,10 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -WhatIf
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -AddMissingPermissions -RunZizmor
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -ZizmorFix -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -ZizmorFix -RunZizmor
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -40,6 +44,8 @@ param(
     [string[]] $Exclude = @(),
 
     [switch] $SkipMajorBump,
+
+    [switch] $AddMissingPermissions,
 
     [switch] $NoNarrow,
 
@@ -83,16 +89,23 @@ function Get-LatestStableMajorVersion {
 
     $major = $null
 
-    # Prefer the latest non-draft, non-prerelease GitHub Release tag.
-    $latestTag = gh api "repos/$RepoSlug/releases/latest" --jq '.tag_name' 2>$null
-    if ($LASTEXITCODE -eq 0 -and $latestTag -match '^v(\d+)(?:\.\d+){0,2}$') {
-        $major = [int]$Matches[1]
+    # Inspect recent non-draft, non-prerelease GitHub Releases and pick the highest semver major.
+    # Avoid /releases/latest because a backport patch (e.g. v2.3.2 published after v3.1.1) becomes "latest".
+    $releaseTags = gh api "repos/$RepoSlug/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' 2>$null
+    if ($LASTEXITCODE -eq 0 -and $releaseTags) {
+        $majors = foreach ($t in @($releaseTags)) {
+            if ($t -match '^v(\d+)(?:\.\d+){0,2}$') { [int]$Matches[1] }
+        }
+        if ($majors) {
+            $major = ($majors | Measure-Object -Maximum).Maximum
+        }
     }
-    else {
+
+    if ($null -eq $major) {
         # Fallback for action repos that publish tags without GitHub Releases.
         $tags = gh api "repos/$RepoSlug/tags?per_page=100" --jq '.[].name' 2>$null
         if ($LASTEXITCODE -eq 0 -and $tags) {
-            $majors = foreach ($t in $tags) {
+            $majors = foreach ($t in @($tags)) {
                 if ($t -match '^v(\d+)(?:\.\d+){0,2}$') { [int]$Matches[1] }
             }
             if ($majors) {
@@ -156,6 +169,179 @@ function Update-WorkflowMajorVersions {
     return $bumps.ToArray()
 }
 
+function Test-IsOnlyWorkflowCall {
+    param([Parameter(Mandatory)][string] $Content)
+
+    if ($Content -match '(?m)^on:\s*workflow_call\s*(?:#.*)?$' -or
+        $Content -match '(?m)^on:\s*\[\s*workflow_call\s*\]\s*(?:#.*)?$') {
+        return $true
+    }
+
+    $onMatch = [regex]::Match($Content, '(?ms)^on:\s*(?:#[^\r\n]*)?\r?\n(?<body>(?:[ \t]+[^\r\n]*\r?\n|\r?\n)*)')
+    if (-not $onMatch.Success) { return $false }
+
+    $body = $onMatch.Groups['body'].Value
+    $lines = $body -split '\r?\n' | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' }
+    if ($lines.Count -eq 0) { return $false }
+
+    $minIndent = ($lines | ForEach-Object { ([regex]::Match($_, '^[ \t]+')).Length } | Measure-Object -Minimum).Minimum
+    $triggerKeys = foreach ($line in $lines) {
+        if ($line -match "^[ \t]{$minIndent}([A-Za-z0-9_-]+)\s*:") { $Matches[1] }
+        elseif ($line -match "^[ \t]{$minIndent}-\s*([A-Za-z0-9_-]+)") { $Matches[1] }
+    }
+    $unique = @($triggerKeys | Select-Object -Unique)
+    return ($unique.Count -eq 1 -and $unique[0] -eq 'workflow_call')
+}
+
+function Get-WorkflowJobPermissionsInfo {
+    param([Parameter(Mandatory)][string] $Content)
+
+    $jobsMatch = [regex]::Match($Content, '(?ms)^jobs:\s*(?:#[^\r\n]*)?\r?\n(?<body>.*)$')
+    if (-not $jobsMatch.Success) {
+        return [pscustomobject]@{ JobCount = 0; AllJobsHavePermissions = $false }
+    }
+
+    $jobLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in ($jobsMatch.Groups['body'].Value -split '\r?\n')) {
+        # Stop if another top-level key starts at column 0.
+        if ($line -match '^[A-Za-z0-9_-]+\s*:') { break }
+        $jobLines.Add($line)
+    }
+
+    $nonEmpty = @($jobLines | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' })
+    if ($nonEmpty.Count -eq 0) {
+        return [pscustomobject]@{ JobCount = 0; AllJobsHavePermissions = $false }
+    }
+
+    $jobIndent = ($nonEmpty | ForEach-Object { ([regex]::Match($_, '^[ \t]+')).Length } | Measure-Object -Minimum).Minimum
+    $jobs = [System.Collections.Generic.List[bool]]::new()
+    $currentHasPerms = $false
+    $inJob = $false
+
+    foreach ($line in $jobLines) {
+        if ($line -match '^\s*$' -or $line -match '^\s*#') { continue }
+        $indent = ([regex]::Match($line, '^[ \t]*')).Length
+        if ($indent -eq $jobIndent -and $line -match '^[ \t]+[A-Za-z0-9_.-]+\s*:') {
+            if ($inJob) { $jobs.Add($currentHasPerms) }
+            $inJob = $true
+            $currentHasPerms = $false
+        }
+        elseif ($inJob -and $indent -gt $jobIndent -and $line -match '^[ \t]+permissions\s*:') {
+            # Match job-level permissions (first indentation level inside the job, not nested inside steps).
+            $propIndent = $indent
+            if ($propIndent -le ($jobIndent + 4)) {
+                $currentHasPerms = $true
+            }
+        }
+    }
+    if ($inJob) { $jobs.Add($currentHasPerms) }
+
+    return [pscustomobject]@{
+        JobCount               = $jobs.Count
+        AllJobsHavePermissions = ($jobs.Count -gt 0 -and -not ($jobs -contains $false))
+    }
+}
+
+function Add-MissingWorkflowPermissions {
+    param(
+        [Parameter(Mandatory)][string] $RepoPath,
+        [switch] $WhatIfMode
+    )
+
+    $workflowDir = Join-Path $RepoPath '.github\workflows'
+    $files = Get-ChildItem -LiteralPath $workflowDir -File |
+        Where-Object { $_.Extension -in @('.yml', '.yaml') }
+
+    $changes = [System.Collections.Generic.List[pscustomobject]]::new()
+
+    foreach ($file in $files) {
+        $content = [IO.File]::ReadAllText($file.FullName)
+
+        # Already has top-level permissions, no jobs block, pure reusable workflow, or every job sets permissions.
+        if ($content -match '(?m)^permissions\s*:') { continue }
+        if ($content -notmatch '(?m)^jobs\s*:') { continue }
+        if (Test-IsOnlyWorkflowCall -Content $content) { continue }
+
+        $jobInfo = Get-WorkflowJobPermissionsInfo -Content $content
+        if ($jobInfo.AllJobsHavePermissions) { continue }
+
+        $perms = [ordered]@{}
+        if ($content -match '(?i)uses:\s*[''"]?actions/checkout@') {
+            $perms['contents'] = 'read'
+        }
+        if ($content -match '(?i)uses:\s*[''"]?(azure/login|aws-actions/configure-aws-credentials|google-github-actions/auth)@') {
+            $perms['id-token'] = 'write'
+        }
+        if ($content -match '(?i)uses:\s*[''"]?github/codeql-action/(analyze|upload-sarif)@') {
+            if (-not $perms.Contains('contents')) { $perms['contents'] = 'read' }
+            $perms['actions'] = 'read'
+            $perms['security-events'] = 'write'
+        }
+        if ($content -match '(?i)uses:\s*[''"]?actions/attest-build-provenance@') {
+            $perms['id-token'] = 'write'
+            $perms['attestations'] = 'write'
+        }
+        if ($content -match '(?i)uses:\s*[''"]?peter-evans/create-pull-request@') {
+            $perms['contents'] = 'write'
+            $perms['pull-requests'] = 'write'
+        }
+        if ($content -match '(?i)uses:\s*[''"]?actions/deploy-pages@') {
+            $perms['pages'] = 'write'
+            $perms['id-token'] = 'write'
+        }
+
+        $reviewReasons = [System.Collections.Generic.List[string]]::new()
+        if ($content -match '(?i)uses:\s*[''"]?[^''"\r\n]+/\.github/workflows/') {
+            $reviewReasons.Add('calls reusable workflow')
+        }
+        if ($content -match '(?i)\b(GITHUB_TOKEN|github\.token)\b') {
+            $reviewReasons.Add('uses GITHUB_TOKEN')
+        }
+        if ($content -match '(?m)\bgh\s+(pr|issue|release|api|repo|workflow|run)\b|\bgit\s+push\b') {
+            $reviewReasons.Add('runs gh/git push')
+        }
+        if ($content -match '(?i)uses:\s*[''"]?actions/github-script@') {
+            $reviewReasons.Add('uses actions/github-script')
+        }
+        if ($jobInfo.JobCount -gt 1 -and ($perms.Values -contains 'write')) {
+            $reviewReasons.Add('multi-job workflow with write scope (consider job-level permissions)')
+        }
+
+        $eol = if ($content -match "`r`n") { "`r`n" } else { "`n" }
+        $permBlock = if ($perms.Count -eq 0) {
+            "permissions: {}$eol$eol"
+        }
+        else {
+            $lines = @('permissions:')
+            foreach ($k in $perms.Keys) {
+                $lines += "  ${k}: $($perms[$k])"
+            }
+            ($lines -join $eol) + "$eol$eol"
+        }
+
+        $updated = [regex]::Replace($content, '(?m)^jobs\s*:', {
+            param($m)
+            return $permBlock + $m.Value
+        }, 1)
+
+        if ($updated -ne $content -and -not $WhatIfMode) {
+            [IO.File]::WriteAllText($file.FullName, $updated, [System.Text.UTF8Encoding]::new($false))
+        }
+
+        if ($reviewReasons.Count -gt 0) {
+            Write-Warning "$($file.Name): added inferred permissions; review recommended ($($reviewReasons -join '; '))."
+        }
+
+        $changes.Add([pscustomobject]@{
+            File          = $file.Name
+            Permissions   = if ($perms.Count -eq 0) { '{}' } else { ($perms.Keys | ForEach-Object { "${_}:$($perms[$_])" }) -join ', ' }
+            ReviewReasons = $reviewReasons.ToArray()
+        })
+    }
+
+    return $changes.ToArray()
+}
+
 function Get-LocalRepositories {
     $escapedPrefixes = $Prefix | ForEach-Object { [regex]::Escape($_) }
     $prefixPattern = '^(' + ($escapedPrefixes -join '|') + ')'
@@ -202,12 +388,14 @@ function Invoke-RepoUpdate {
 
     if ($workflowFiles.Count -eq 0) {
         return [pscustomobject]@{
-            Repository     = $RepoDir.Name
-            Status         = 'Skipped (no workflows)'
-            Bumps          = 0
-            LockfileValid  = $null
-            ZizmorFindings = $null
-            Error          = $null
+            Repository        = $RepoDir.Name
+            Status            = 'Skipped (no workflows)'
+            Bumps             = 0
+            PermissionsAdded  = 0
+            PermissionsReview = $null
+            LockfileValid     = $null
+            ZizmorFindings    = $null
+            Error             = $null
         }
     }
 
@@ -216,6 +404,12 @@ function Invoke-RepoUpdate {
     if (-not $SkipMajorBump) {
         $bumps = @(Update-WorkflowMajorVersions -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode)
     }
+
+    $permChanges = @()
+    if ($AddMissingPermissions) {
+        $permChanges = @(Add-MissingWorkflowPermissions -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode)
+    }
+    $permReviewFiles = @($permChanges | Where-Object { $_.ReviewReasons.Count -gt 0 } | ForEach-Object { $_.File })
 
     $zizmorFindings = $null
     $lockValid = $null
@@ -275,12 +469,14 @@ function Invoke-RepoUpdate {
         }
 
         return [pscustomobject]@{
-            Repository     = $RepoDir.Name
-            Status         = $status
-            Bumps          = $bumps.Count
-            LockfileValid  = $lockValid
-            ZizmorFindings = $zizmorFindings
-            Error          = $null
+            Repository        = $RepoDir.Name
+            Status            = $status
+            Bumps             = $bumps.Count
+            PermissionsAdded  = $permChanges.Count
+            PermissionsReview = if ($permReviewFiles.Count -gt 0) { $permReviewFiles -join ', ' } else { $null }
+            LockfileValid     = $lockValid
+            ZizmorFindings    = $zizmorFindings
+            Error             = $null
         }
     }
     finally {
@@ -300,12 +496,14 @@ foreach ($repoDir in $targets) {
     }
     catch {
         [pscustomobject]@{
-            Repository     = $repoDir.Name
-            Status         = 'Failed'
-            Bumps          = $null
-            LockfileValid  = $null
-            ZizmorFindings = $null
-            Error          = $_.Exception.Message
+            Repository        = $repoDir.Name
+            Status            = 'Failed'
+            Bumps             = $null
+            PermissionsAdded  = $null
+            PermissionsReview = $null
+            LockfileValid     = $null
+            ZizmorFindings    = $null
+            Error             = $_.Exception.Message
         }
     }
 }
