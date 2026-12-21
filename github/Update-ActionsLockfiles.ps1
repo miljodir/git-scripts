@@ -17,17 +17,21 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      latest semver release in that major, or falling back to the exact verified tag for SHA pins
      when no maintained major tag exists). Automatically passes --no-narrow to `gh actions-lock`
      so workflows stay on readable tags while commit SHAs live in actions.lock.
-  3. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
+  3. With -AddMissingPermissions, adds least-privilege `permissions:` blocks to workflows
      missing both workflow-level and full job-level permissions (skipping pure
      `workflow_call` reusable workflows), inspecting called local/remote reusable workflows
-     via `gh api` to merge their required scopes, inferring common action scopes, and
-     flagging unresolvable templates or `GITHUB_TOKEN`/`gh`/`git push` usage for review.
-  4. With -ZizmorFix (or -ZizmorFixMode safe|unsafe-only|all), runs `zizmor --fix=<mode>`
+     via `gh api` to merge their required scopes, placing `permissions: {}` at top level
+     with per-job scopes on multi-job workflows needing write access, and flagging
+     unresolvable templates or `GITHUB_TOKEN`/`gh`/`git push` usage for review.
+  4. With -FixExcessivePermissions, tightens multi-job workflows that declare top-level
+     write scopes by replacing top-level `permissions:` with `permissions: {}` and moving
+     the inherited scopes down to each job that does not already set its own `permissions:`.
+  5. With -ZizmorFix (or -ZizmorFixMode safe|unsafe-only|all), runs `zizmor --fix=<mode>`
      before locking (default mode: `safe`; specifying `-ZizmorFixMode` enables fixing).
-  5. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
+  6. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
      semver tags like @v7.0.1 unless -NoNarrow or -UnpinToMajor is set, and writing
      .github/workflows/actions.lock), then verifies with `gh actions-lock --verify --no-interactive`.
-  6. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
+  7. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
      actions that actions.lock does not yet cover).
 
 Does not clone, commit, push, or create pull requests.
@@ -36,10 +40,10 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -WhatIf
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -RunZizmor
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -ZizmorFixMode all -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -56,6 +60,8 @@ param(
     [switch] $UnpinToMajor,
 
     [switch] $AddMissingPermissions,
+
+    [switch] $FixExcessivePermissions,
 
     [switch] $NoNarrow,
 
@@ -429,52 +435,177 @@ function Test-IsOnlyWorkflowCall {
     return ($unique.Count -eq 1 -and $unique[0] -eq 'workflow_call')
 }
 
-function Get-WorkflowJobPermissionsInfo {
-    param([Parameter(Mandatory)][string] $Content)
+function Format-PermissionsYamlLines {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IDictionary] $Scopes,
+        [string] $Indent = ''
+    )
 
-    $jobsMatch = [regex]::Match($Content, '(?ms)^jobs:\s*(?:#[^\r\n]*)?\r?\n(?<body>.*)$')
-    if (-not $jobsMatch.Success) {
-        return [pscustomobject]@{ JobCount = 0; AllJobsHavePermissions = $false }
+    if ($Scopes.Count -eq 0) {
+        return @("${Indent}permissions: {}")
     }
 
-    $jobLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in ($jobsMatch.Groups['body'].Value -split '\r?\n')) {
-        # Stop if another top-level key starts at column 0.
-        if ($line -match '^[A-Za-z0-9_-]+\s*:') { break }
-        $jobLines.Add($line)
+    $result = [System.Collections.Generic.List[string]]::new()
+    $result.Add("${Indent}permissions:")
+    foreach ($k in $Scopes.Keys) {
+        $result.Add("${Indent}  ${k}: $($Scopes[$k])")
     }
+    return $result.ToArray()
+}
 
-    $nonEmpty = @($jobLines | Where-Object { $_ -match '\S' -and $_ -notmatch '^\s*#' })
-    if ($nonEmpty.Count -eq 0) {
-        return [pscustomobject]@{ JobCount = 0; AllJobsHavePermissions = $false }
-    }
+function Get-WorkflowJobBlocks {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Lines)
 
-    $jobIndent = ($nonEmpty | ForEach-Object { ([regex]::Match($_, '^[ \t]+')).Length } | Measure-Object -Minimum).Minimum
-    $jobs = [System.Collections.Generic.List[bool]]::new()
-    $currentHasPerms = $false
-    $inJob = $false
-
-    foreach ($line in $jobLines) {
-        if ($line -match '^\s*$' -or $line -match '^\s*#') { continue }
-        $indent = ([regex]::Match($line, '^[ \t]*')).Length
-        if ($indent -eq $jobIndent -and $line -match '^[ \t]+[A-Za-z0-9_.-]+\s*:') {
-            if ($inJob) { $jobs.Add($currentHasPerms) }
-            $inJob = $true
-            $currentHasPerms = $false
+    $jobsLineIdx = -1
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^jobs\s*:(?:\s*#.*)?$') {
+            $jobsLineIdx = $i
+            break
         }
-        elseif ($inJob -and $indent -gt $jobIndent -and $line -match '^[ \t]+permissions\s*:') {
-            # Match job-level permissions (first indentation level inside the job, not nested inside steps).
-            $propIndent = $indent
-            if ($propIndent -le ($jobIndent + 4)) {
-                $currentHasPerms = $true
+    }
+    if ($jobsLineIdx -lt 0) { return @() }
+
+    $jobsEndIdx = $Lines.Count - 1
+    for ($i = $jobsLineIdx + 1; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^[A-Za-z0-9_-]+\s*:') {
+            $jobsEndIdx = $i - 1
+            break
+        }
+    }
+
+    $jobIndent = $null
+    for ($i = $jobsLineIdx + 1; $i -le $jobsEndIdx; $i++) {
+        $l = $Lines[$i]
+        if ($l -match '^\s*$' -or $l -match '^\s*#') { continue }
+        $indent = ([regex]::Match($l, '^[ \t]*')).Length
+        if ($indent -gt 0 -and ($null -eq $jobIndent -or $indent -lt $jobIndent)) {
+            $jobIndent = $indent
+        }
+    }
+    if ($null -eq $jobIndent) { return @() }
+
+    $headers = [System.Collections.Generic.List[pscustomobject]]::new()
+    for ($i = $jobsLineIdx + 1; $i -le $jobsEndIdx; $i++) {
+        $l = $Lines[$i]
+        if ($l -match '^\s*$' -or $l -match '^\s*#') { continue }
+        $indent = ([regex]::Match($l, '^[ \t]*')).Length
+        if ($indent -eq $jobIndent -and $l -match '^[ \t]+(?<name>[A-Za-z0-9_.-]+)\s*:') {
+            $headers.Add([pscustomobject]@{
+                Name       = $Matches['name']
+                HeaderLine = $i
+                IndentStr  = $l.Substring(0, $indent)
+            })
+        }
+    }
+
+    $blocks = [System.Collections.Generic.List[pscustomobject]]::new()
+    for ($h = 0; $h -lt $headers.Count; $h++) {
+        $start = $headers[$h].HeaderLine
+        $end = if ($h + 1 -lt $headers.Count) { $headers[$h + 1].HeaderLine - 1 } else { $jobsEndIdx }
+
+        $bodyIndentStr = $null
+        $hasPerms = $false
+        for ($i = $start + 1; $i -le $end; $i++) {
+            $l = $Lines[$i]
+            if ($l -match '^\s*$' -or $l -match '^\s*#') { continue }
+            $indent = ([regex]::Match($l, '^[ \t]*')).Length
+            if ($indent -gt $jobIndent) {
+                if ($null -eq $bodyIndentStr) {
+                    $bodyIndentStr = $l.Substring(0, $indent)
+                }
+                if ($indent -le ($jobIndent + 4) -and $l -match '^[ \t]+permissions\s*:') {
+                    $hasPerms = $true
+                }
+            }
+        }
+        if ($null -eq $bodyIndentStr) {
+            $bodyIndentStr = $headers[$h].IndentStr + '  '
+        }
+
+        $blocks.Add([pscustomobject]@{
+            Name           = $headers[$h].Name
+            HeaderLine     = $start
+            EndLine        = $end
+            BodyIndent     = $bodyIndentStr
+            HasPermissions = $hasPerms
+            Content        = ($Lines[$start..$end] -join "`n")
+        })
+    }
+
+    return $blocks.ToArray()
+}
+
+function Get-TopLevelPermissionsBlock {
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Lines)
+
+    $validScopes = 'actions|artifact-metadata|attestations|checks|contents|deployments|discussions|id-token|issues|models|packages|pages|pull-requests|repository-projects|security-events|statuses'
+
+    $startIdx = -1
+    $val = ''
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i] -match '^permissions\s*:\s*(?<val>.*)$') {
+            $startIdx = $i
+            $val = ($Matches['val'] -replace '\s+#.*$', '').Trim()
+            break
+        }
+    }
+    if ($startIdx -lt 0) { return $null }
+
+    $scopes = [ordered]@{}
+    $special = $null
+    $endIdx = $startIdx
+
+    if ($val -eq '{}') {
+        # Empty permissions map
+    }
+    elseif ($val -in @('read-all', 'write-all')) {
+        $special = $val
+    }
+    elseif ($val -match '^\{(?<inner>[^}]*)\}$') {
+        foreach ($pair in ($Matches['inner'] -split ',')) {
+            if ($pair -match "^\s*(?<scope>$validScopes)\s*:\s*(?<level>read|write|none)\s*$") {
+                $scopes[$Matches['scope'].ToLowerInvariant()] = $Matches['level'].ToLowerInvariant()
             }
         }
     }
-    if ($inJob) { $jobs.Add($currentHasPerms) }
+    elseif ($val -eq '') {
+        $j = $startIdx + 1
+        while ($j -lt $Lines.Count) {
+            $sub = $Lines[$j]
+            if ($sub -match '^\s*$') {
+                $j++
+                continue
+            }
+            if ($sub -notmatch '^[ \t]+') { break }
+            $cleanSub = ($sub -replace '\s+#.*$', '').Trim()
+            if ($cleanSub -match "^(?<scope>$validScopes)\s*:\s*(?<level>read|write|none)$") {
+                $scopes[$Matches['scope'].ToLowerInvariant()] = $Matches['level'].ToLowerInvariant()
+                $endIdx = $j
+            }
+            elseif ($sub -match '^[ \t]+#') {
+                $endIdx = $j
+            }
+            $j++
+        }
+    }
 
     return [pscustomobject]@{
-        JobCount               = $jobs.Count
-        AllJobsHavePermissions = ($jobs.Count -gt 0 -and -not ($jobs -contains $false))
+        StartLine = $startIdx
+        EndLine   = $endIdx
+        Scopes    = $scopes
+        Special   = $special
+        HasWrite  = ($special -eq 'write-all' -or ($scopes.Values -contains 'write'))
+    }
+}
+
+function Get-WorkflowJobPermissionsInfo {
+    param([Parameter(Mandatory)][string] $Content)
+
+    $lines = $Content -split '\r?\n'
+    $blocks = @(Get-WorkflowJobBlocks -Lines $lines)
+    return [pscustomobject]@{
+        JobCount               = $blocks.Count
+        AllJobsHavePermissions = ($blocks.Count -gt 0 -and -not ($blocks.HasPermissions -contains $false))
     }
 }
 
@@ -757,20 +888,31 @@ function Add-MissingWorkflowPermissions {
         if ($content -notmatch '(?m)^jobs\s*:') { continue }
         if (Test-IsOnlyWorkflowCall -Content $content) { continue }
 
-        $jobInfo = Get-WorkflowJobPermissionsInfo -Content $content
-        if ($jobInfo.AllJobsHavePermissions) { continue }
+        $eol = if ($content -match "`r`n") { "`r`n" } else { "`n" }
+        $lines = $content -split '\r?\n'
+        $jobBlocks = @(Get-WorkflowJobBlocks -Lines $lines)
+        if ($jobBlocks.Count -eq 0 -or -not ($jobBlocks.HasPermissions -contains $false)) { continue }
 
-        $perms = Get-InferredPermissionsFromActions -Content $content
         $reviewReasons = [System.Collections.Generic.List[string]]::new()
+        $perJobPerms = @{}
+        $anyJobWrite = $false
+        $anyJobPreScoped = ($jobBlocks.HasPermissions -contains $true)
 
-        $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        $null = $visited.Add("local:$($file.FullName.ToLowerInvariant())")
-        Resolve-ReusableWorkflowPermissions `
-            -Content $content `
-            -LocalRepoPath $RepoPath `
-            -TargetPerms $perms `
-            -ReviewReasons $reviewReasons `
-            -Visited $visited
+        foreach ($job in $jobBlocks) {
+            if ($job.HasPermissions) { continue }
+            $jobPerms = Get-InferredPermissionsFromActions -Content $job.Content
+            $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $null = $visited.Add("local:$($file.FullName.ToLowerInvariant())")
+            Resolve-ReusableWorkflowPermissions `
+                -Content $job.Content `
+                -LocalRepoPath $RepoPath `
+                -TargetPerms $jobPerms `
+                -ReviewReasons $reviewReasons `
+                -Visited $visited
+
+            $perJobPerms[$job.HeaderLine] = $jobPerms
+            if ($jobPerms.Values -contains 'write') { $anyJobWrite = $true }
+        }
 
         if ($content -match '(?i)\b(GITHUB_TOKEN|github\.token)\b') {
             $reviewReasons.Add('uses GITHUB_TOKEN')
@@ -781,43 +923,137 @@ function Add-MissingWorkflowPermissions {
         if ($content -match '(?i)uses:\s*[''"]?actions/github-script@') {
             $reviewReasons.Add('uses actions/github-script')
         }
-        if ($jobInfo.JobCount -gt 1 -and ($perms.Values -contains 'write')) {
-            $reviewReasons.Add('multi-job workflow with write scope (consider job-level permissions)')
-        }
 
-        $eol = if ($content -match "`r`n") { "`r`n" } else { "`n" }
-        $permBlock = if ($perms.Count -eq 0) {
-            "permissions: {}$eol$eol"
+        $useJobLevel = ($jobBlocks.Count -gt 1 -and ($anyJobWrite -or $anyJobPreScoped))
+        $updated = $content
+        $summaryPerms = ''
+
+        if ($useJobLevel) {
+            $newLines = [System.Collections.Generic.List[string]]::new()
+            $insertedTop = $false
+            $jobByHeader = @{}
+            foreach ($job in $jobBlocks) { $jobByHeader[$job.HeaderLine] = $job }
+
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if (-not $insertedTop -and $lines[$i] -match '^jobs\s*:(?:\s*#.*)?$') {
+                    $newLines.Add('permissions: {}')
+                    $newLines.Add('')
+                    $insertedTop = $true
+                }
+                $newLines.Add($lines[$i])
+                if ($jobByHeader.ContainsKey($i)) {
+                    $job = $jobByHeader[$i]
+                    if (-not $job.HasPermissions) {
+                        foreach ($pl in (Format-PermissionsYamlLines -Scopes $perJobPerms[$i] -Indent $job.BodyIndent)) {
+                            $newLines.Add($pl)
+                        }
+                    }
+                }
+            }
+            $updated = $newLines -join $eol
+            $summaryPerms = 'top:{}, per-job'
         }
         else {
-            $lines = @('permissions:')
-            foreach ($k in $perms.Keys) {
-                $lines += "  ${k}: $($perms[$k])"
+            $perms = [ordered]@{}
+            foreach ($job in $jobBlocks) {
+                if ($perJobPerms.ContainsKey($job.HeaderLine)) {
+                    Merge-WorkflowPermissions -Target $perms -Source $perJobPerms[$job.HeaderLine]
+                }
             }
-            ($lines -join $eol) + "$eol$eol"
+            $permBlock = ((Format-PermissionsYamlLines -Scopes $perms) -join $eol) + "$eol$eol"
+            $updated = [regex]::Replace($content, '(?m)^jobs\s*:', {
+                param($m)
+                return $permBlock + $m.Value
+            }, 1)
+            $summaryPerms = if ($perms.Count -eq 0) { '{}' } else { ($perms.Keys | ForEach-Object { "${_}:$($perms[$_])" }) -join ', ' }
         }
-
-        $updated = [regex]::Replace($content, '(?m)^jobs\s*:', {
-            param($m)
-            return $permBlock + $m.Value
-        }, 1)
 
         if ($updated -ne $content -and -not $WhatIfMode) {
             [IO.File]::WriteAllText($file.FullName, $updated, [System.Text.UTF8Encoding]::new($false))
         }
 
-        if ($reviewReasons.Count -gt 0) {
-            Write-Warning "$($file.Name): added inferred permissions; review recommended ($($reviewReasons -join '; '))."
+        $uniqueReasons = @($reviewReasons | Select-Object -Unique)
+        if ($uniqueReasons.Count -gt 0) {
+            Write-Warning "$($file.Name): added inferred permissions; review recommended ($($uniqueReasons -join '; '))."
         }
 
         $changes.Add([pscustomobject]@{
             File          = $file.Name
-            Permissions   = if ($perms.Count -eq 0) { '{}' } else { ($perms.Keys | ForEach-Object { "${_}:$($perms[$_])" }) -join ', ' }
-            ReviewReasons = $reviewReasons.ToArray()
+            Permissions   = $summaryPerms
+            ReviewReasons = $uniqueReasons
         })
     }
 
     return $changes.ToArray()
+}
+
+function Repair-ExcessiveWorkflowPermissions {
+    param(
+        [Parameter(Mandatory)][string] $RepoPath,
+        [switch] $WhatIfMode
+    )
+
+    $workflowDir = Join-Path $RepoPath '.github\workflows'
+    $files = Get-ChildItem -LiteralPath $workflowDir -File |
+        Where-Object { $_.Extension -in @('.yml', '.yaml') }
+
+    $fixes = [System.Collections.Generic.List[pscustomobject]]::new()
+
+    foreach ($file in $files) {
+        $content = [IO.File]::ReadAllText($file.FullName)
+        $eol = if ($content -match "`r`n") { "`r`n" } else { "`n" }
+        $lines = $content -split '\r?\n'
+
+        $top = Get-TopLevelPermissionsBlock -Lines $lines
+        if ($null -eq $top -or -not $top.HasWrite) { continue }
+
+        if ($top.Special -eq 'write-all') {
+            Write-Warning "$($file.Name): top-level 'permissions: write-all' cannot be narrowed safely without review; skipping."
+            continue
+        }
+
+        $jobBlocks = @(Get-WorkflowJobBlocks -Lines $lines)
+        if ($jobBlocks.Count -le 1) { continue }
+
+        $jobByHeader = @{}
+        foreach ($job in $jobBlocks) { $jobByHeader[$job.HeaderLine] = $job }
+
+        $newLines = [System.Collections.Generic.List[string]]::new()
+        $jobsUpdated = 0
+
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($i -eq $top.StartLine) {
+                $newLines.Add('permissions: {}')
+                $i = $top.EndLine
+                continue
+            }
+
+            $newLines.Add($lines[$i])
+            if ($jobByHeader.ContainsKey($i)) {
+                $job = $jobByHeader[$i]
+                if (-not $job.HasPermissions) {
+                    foreach ($pl in (Format-PermissionsYamlLines -Scopes $top.Scopes -Indent $job.BodyIndent)) {
+                        $newLines.Add($pl)
+                    }
+                    $jobsUpdated++
+                }
+            }
+        }
+
+        $updated = $newLines -join $eol
+        if ($updated -ne $content) {
+            if (-not $WhatIfMode) {
+                [IO.File]::WriteAllText($file.FullName, $updated, [System.Text.UTF8Encoding]::new($false))
+            }
+            $fixes.Add([pscustomobject]@{
+                File        = $file.Name
+                JobsUpdated = $jobsUpdated
+                Scopes      = ($top.Scopes.Keys | ForEach-Object { "${_}:$($top.Scopes[$_])" }) -join ', '
+            })
+        }
+    }
+
+    return $fixes.ToArray()
 }
 
 function Get-LocalRepositories {
@@ -871,6 +1107,7 @@ function Invoke-RepoUpdate {
             Bumps             = 0
             Unpinned          = 0
             PermissionsAdded  = 0
+            PermissionsFixed  = 0
             PermissionsReview = $null
             LockfileValid     = $null
             ZizmorFindings    = $null
@@ -896,6 +1133,11 @@ function Invoke-RepoUpdate {
         $permChanges = @(Add-MissingWorkflowPermissions -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode)
     }
     $permReviewFiles = @($permChanges | Where-Object { $_.ReviewReasons.Count -gt 0 } | ForEach-Object { $_.File })
+
+    $permFixes = @()
+    if ($FixExcessivePermissions) {
+        $permFixes = @(Repair-ExcessiveWorkflowPermissions -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode)
+    }
 
     $zizmorFindings = $null
     $lockValid = $null
@@ -960,6 +1202,7 @@ function Invoke-RepoUpdate {
             Bumps             = $bumps.Count
             Unpinned          = $unpinned.Count
             PermissionsAdded  = $permChanges.Count
+            PermissionsFixed  = $permFixes.Count
             PermissionsReview = if ($permReviewFiles.Count -gt 0) { $permReviewFiles -join ', ' } else { $null }
             LockfileValid     = $lockValid
             ZizmorFindings    = $zizmorFindings
@@ -988,6 +1231,7 @@ foreach ($repoDir in $targets) {
             Bumps             = $null
             Unpinned          = $null
             PermissionsAdded  = $null
+            PermissionsFixed  = $null
             PermissionsReview = $null
             LockfileValid     = $null
             ZizmorFindings    = $null

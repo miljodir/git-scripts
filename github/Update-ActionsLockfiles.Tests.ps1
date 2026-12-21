@@ -324,16 +324,18 @@ jobs:
 
         $results.Count | Should -Be 1
         $results[0].PermissionsAdded | Should -Be 6
-        # call-only.yml and call-local.yml resolved cleanly from explicit permissions (no review needed);
-        # ci.yml has 2 jobs with write scope; call-unscoped.yml inferred from actions; call-missing.yml could not be fetched.
-        ($results[0].PermissionsReview -split ', ' | Sort-Object) | Should -Be @('call-missing.yml', 'call-unscoped.yml', 'ci.yml')
+        # call-only.yml, call-local.yml, and ci.yml (now job-scoped) resolved cleanly without review;
+        # call-unscoped.yml inferred from actions; call-missing.yml could not be fetched.
+        ($results[0].PermissionsReview -split ', ' | Sort-Object) | Should -Be @('call-missing.yml', 'call-unscoped.yml')
 
         $webhook = Get-Content -Raw (Join-Path $wfDir 'webhook.yml')
         $webhook | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
 
-        # ci.yml merges actions + reusable.yaml (contents: read upgraded to write, id-token: write, pull-requests: write)
+        # ci.yml has 2 jobs and needs write scopes, so it gets top-level permissions: {} and per-job minimal scopes
         $ci = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
-        $ci | Should -Match '(?m)^permissions:\r?\n  contents: write\r?\n  id-token: write\r?\n  pull-requests: write\r?\n\r?\njobs:'
+        $ci | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
+        $ci | Should -Match '(?m)^  build:\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write\r?\n'
+        $ci | Should -Match '(?m)^  call-reusable:\r?\n    permissions:\r?\n      contents: write\r?\n      id-token: write\r?\n      pull-requests: write\r?\n'
 
         $callOnly = Get-Content -Raw (Join-Path $wfDir 'call-only.yml')
         $callOnly | Should -Match '(?m)^permissions:\r?\n  contents: write\r?\n  id-token: write\r?\n  pull-requests: write\r?\n\r?\njobs:'
@@ -448,5 +450,102 @@ jobs:
         $zizmorCalls.Clear()
         $null = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -ZizmorFixMode all -WhatIf)
         ($zizmorCalls | Where-Object { $_ -like '--fix=*' }).Count | Should -Be 0
+    }
+
+    It 'tightens multi-job top-level write permissions when -FixExcessivePermissions is set' {
+        $dir = Join-Path $script:root 'wl-app'
+        $wfDir = Join-Path $dir '.github\workflows'
+
+        Set-Content -Path (Join-Path $wfDir 'multi-write.yml') -Value @"
+name: Multi Write
+on: push
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+  lint:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'single-write.yml') -Value @"
+name: Single Write
+on: push
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'multi-readonly.yml') -Value @"
+name: Multi Readonly
+on: push
+permissions:
+  contents: read
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b
+"@
+
+        Set-Content -Path (Join-Path $wfDir 'write-all.yml') -Value @"
+name: Write All
+on: push
+permissions: write-all
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b
+"@
+
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        # Dry run reports fix without modifying files
+        $before = Get-Content -Raw (Join-Path $wfDir 'multi-write.yml')
+        $whatIf = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -FixExcessivePermissions -WhatIf -WarningAction SilentlyContinue)
+        $whatIf[0].PermissionsFixed | Should -Be 1
+        (Get-Content -Raw (Join-Path $wfDir 'multi-write.yml')) | Should -Be $before
+
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -SkipMajorBump -FixExcessivePermissions -WarningAction SilentlyContinue)
+        $results[0].PermissionsFixed | Should -Be 1
+
+        $multiWrite = Get-Content -Raw (Join-Path $wfDir 'multi-write.yml')
+        $multiWrite | Should -Match '(?m)^permissions: \{\}\r?\n\r?\njobs:'
+        $multiWrite | Should -Match '(?m)^  deploy:\r?\n    permissions:\r?\n      contents: read\r?\n      id-token: write\r?\n    runs-on: ubuntu-latest'
+        # lint already had tighter job-level permissions; must be preserved without duplication
+        ([regex]::Matches($multiWrite, '(?m)^    permissions:')).Count | Should -Be 2
+        $multiWrite | Should -Match '(?m)^  lint:\r?\n    permissions:\r?\n      contents: read\r?\n    runs-on: ubuntu-latest'
+
+        # Single-job write, multi-job read-only, and write-all remain unchanged
+        (Get-Content -Raw (Join-Path $wfDir 'single-write.yml')) | Should -Match '(?m)^permissions:\r?\n  contents: read\r?\n  id-token: write'
+        (Get-Content -Raw (Join-Path $wfDir 'multi-readonly.yml')) | Should -Match '(?m)^permissions:\r?\n  contents: read'
+        (Get-Content -Raw (Join-Path $wfDir 'write-all.yml')) | Should -Match '(?m)^permissions: write-all'
     }
 }
