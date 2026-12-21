@@ -1,4 +1,3 @@
-#requires -Version 7.0
 <#
 .SYNOPSIS
 Bumps major GitHub Actions versions in local repos, generates .github/workflows/actions.lock
@@ -44,8 +43,27 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -RunZizmor
 
 .EXAMPLE
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -Prefix '' -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
+
+.EXAMPLE
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
+
+.NOTES
+Prerequisites:
+  - PowerShell 7.0+ (enforced via #requires -Version 7.0)
+      winget install --id Microsoft.PowerShell -e
+  - Git (`git`)
+      winget install --id Git.Git -e
+  - GitHub CLI (`gh`), authenticated with `gh auth login`
+      winget install --id GitHub.cli -e
+  - GitHub CLI extension `gh actions-lock`
+      gh extension install github/gh-actions-lock
+      (upgrade: gh extension upgrade gh-actions-lock)
+  - zizmor (optional; required only for -RunZizmor, -ZizmorFix, or -ZizmorFixMode)
+      winget install --id zizmor.zizmor -e
+      (alternatives: brew install zizmor | uv tool install zizmor | pipx install zizmor | cargo install zizmor)
 #>
+#requires -Version 7.0
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string[]] $Root = @('.'),
@@ -94,18 +112,31 @@ $script:MaintainedMajorCache = @{}
 $script:ReusableWorkflowCache = @{}
 
 function Assert-Prerequisites {
+    $missing = [System.Collections.Generic.List[string]]::new()
+
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        throw 'Git (`git`) is required.'
+        $missing.Add('git — install with: winget install --id Git.Git -e')
     }
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
-        throw 'GitHub CLI (`gh`) is required.'
+
+    $hasGh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+    if (-not $hasGh) {
+        $missing.Add('gh (GitHub CLI) — install with: winget install --id GitHub.cli -e (then run: gh auth login)')
+        $missing.Add('gh actions-lock extension — install with: gh extension install github/gh-actions-lock')
     }
-    $extensions = gh extension list 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not ($extensions -match '\bactions-lock\b')) {
-        throw 'GitHub CLI extension `gh actions-lock` is required. Install with: gh extension install github/gh-actions-lock'
+    else {
+        $extensions = gh extension list 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not ($extensions -match '\bactions-lock\b')) {
+            $missing.Add('gh actions-lock extension — install with: gh extension install github/gh-actions-lock')
+        }
     }
+
     if (($RunZizmor -or $script:EnableZizmorFix) -and -not (Get-Command zizmor -ErrorAction SilentlyContinue)) {
-        throw 'zizmor is not installed or not on PATH. Install with: winget install --id zizmor.zizmor -e (or pipx/cargo install zizmor).'
+        $missing.Add('zizmor — install with: winget install --id zizmor.zizmor -e (or brew/uv/pipx/cargo install zizmor)')
+    }
+
+    if ($missing.Count -gt 0) {
+        $details = ($missing | ForEach-Object { "  - $_" }) -join [Environment]::NewLine
+        throw "Missing required prerequisite(s):$([Environment]::NewLine)$details"
     }
 }
 
