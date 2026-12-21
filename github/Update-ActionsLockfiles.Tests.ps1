@@ -29,6 +29,22 @@ BeforeAll {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             return @('v1.0.0', 'v2.3.0', 'v3.0.0-beta.1')
         }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/someorg/no-major-tag/releases?per_page=100') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return @('v1.2.3')
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/actions/checkout/git/ref/tags/v7') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return 'refs/tags/v7'
+        }
+        if ($args[0] -eq 'api' -and $args[1] -eq 'repos/azure/login/git/ref/tags/v3') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
+            return 'refs/tags/v3'
+        }
+        if ($args[0] -eq 'api' -and $args[1] -like 'repos/*/git/ref/tags/*') {
+            Set-Variable -Scope 1 -Name LASTEXITCODE -Value 1
+            return $null
+        }
         if ($args[0] -eq 'actions-lock') {
             Set-Variable -Scope 1 -Name LASTEXITCODE -Value 0
             if ('--no-fix' -in $args) {
@@ -208,5 +224,56 @@ jobs:
 
         $reusable = Get-Content -Raw (Join-Path $wfDir 'reusable.yml')
         $reusable | Should -Not -Match '(?m)^permissions:'
+    }
+
+    It 'unpins minor/patch versions to floating major tags when -UnpinToMajor is set and passes --no-narrow' {
+        $dir = Join-Path $script:root 'wl-app'
+        $wfDir = Join-Path $dir '.github\workflows'
+
+        Set-Content -Path (Join-Path $wfDir 'ci.yml') -Value @"
+name: CI
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@7.0.1
+      - uses: actions/checkout@v7.0.1 # keep comment
+      - uses: azure/login@v3.1.1
+      - uses: someorg/no-major-tag@v1.2.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+"@
+
+        Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
+        git -C $dir init --quiet
+        git -C $dir config user.email test@example.com
+        git -C $dir config user.name Test
+        git -C $dir add .
+        git -C $dir commit -m init --quiet
+
+        # Dry run first: writes nothing, reports exact unpin count
+        $before = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
+        $whatIf = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WhatIf -WarningAction SilentlyContinue)
+        $whatIf[0].Unpinned | Should -Be 3
+        (Get-Content -Raw (Join-Path $wfDir 'ci.yml')) | Should -Be $before
+
+        $stub.calls = @()
+        $results = @(& $script:command -Root $script:root -RepoFilter '^wl-app$' -UnpinToMajor -WarningAction SilentlyContinue)
+
+        $results.Count | Should -Be 1
+        $results[0].Status | Should -Be 'Updated'
+        $results[0].Unpinned | Should -Be 3
+
+        $updated = Get-Content -Raw (Join-Path $wfDir 'ci.yml')
+        $updated | Should -Match '- uses: actions/checkout@v7\r?\n'
+        $updated | Should -Match '- uses: actions/checkout@v7 # keep comment'
+        $updated | Should -Match '- uses: azure/login@v3\r?\n'
+        $updated | Should -Match '- uses: someorg/no-major-tag@v1\.2\.3'
+        $updated | Should -Match 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+
+        # Must invoke gh actions-lock with --no-narrow so major refs are preserved
+        ($stub.calls | Where-Object { $_ -eq 'actions-lock --no-interactive --no-narrow' }).Count | Should -Be 1
     }
 }

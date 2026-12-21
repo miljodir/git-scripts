@@ -11,15 +11,18 @@ Scans local git repositories under -Root whose directory name matches -Prefix
      latest stable major version using cached GitHub release/tag lookups.
      Reusable workflows, local/self-repo actions (./, $/), docker:// images, branch refs,
      and full commit SHAs are left untouched.
-  2. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
+  2. With -UnpinToMajor, rewrites specific minor/patch action refs (e.g. actions/checkout@v7.0.1
+     or @7.0.1 -> @v7) to their floating major tag when that major tag exists upstream, and
+     automatically passes --no-narrow to `gh actions-lock` so the workflow stays on the major tag.
+  3. With -AddMissingPermissions, adds a workflow-level `permissions:` block to workflows
      missing both workflow-level and full job-level permissions (skipping pure
      `workflow_call` reusable workflows), inferring common minimal scopes and flagging
      workflows that call reusable workflows or use `GITHUB_TOKEN`/`gh`/`git push` for review.
-  3. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
-  4. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
-     semver tags like @v7.0.1 and writing .github/workflows/actions.lock), then verifies
-     with `gh actions-lock --verify --no-interactive`.
-  5. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
+  4. With -ZizmorFix, runs `zizmor --fix=safe` before locking.
+  5. Runs `gh actions-lock --no-interactive` (narrowing major refs like @v7 to full
+     semver tags like @v7.0.1 unless -NoNarrow or -UnpinToMajor is set, and writing
+     .github/workflows/actions.lock), then verifies with `gh actions-lock --verify --no-interactive`.
+  6. With -RunZizmor, audits remaining findings (e.g. reusable workflows or composite
      actions that actions.lock does not yet cover).
 
 Does not clone, commit, push, or create pull requests.
@@ -28,7 +31,7 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -WhatIf
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -AddMissingPermissions -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -RunZizmor
 
 .EXAMPLE
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -ZizmorFix -RunZizmor
@@ -45,6 +48,8 @@ param(
 
     [switch] $SkipMajorBump,
 
+    [switch] $UnpinToMajor,
+
     [switch] $AddMissingPermissions,
 
     [switch] $NoNarrow,
@@ -56,12 +61,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Matches workflow `uses:` lines referencing a semver tag like @v6 or @v6.1.0.
+# Matches workflow `uses:` lines referencing a semver tag like @v6, @v7.0.1, or @7.0.1.
 $script:UsesTagRegex = [regex]::new(
-    '(?m)^(?<prefix>[ \t]*(?:-[ \t]*)?uses:[ \t]*(?<quote>[''"]?))(?<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@(?<ref>v(?<major>\d+)(?:\.\d+){0,2})(?<suffix>\k<quote>(?:[ \t]+#[^\r\n]*)?)(?=\r?$)'
+    '(?m)^(?<prefix>[ \t]*(?:-[ \t]*)?uses:[ \t]*(?<quote>[''"]?))(?<action>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?)@(?<ref>(?:v(?<major>\d+)(?:\.\d+){0,2}|(?<major>\d+)\.\d+(?:\.\d+)?))(?<suffix>\k<quote>(?:[ \t]+#[^\r\n]*)?)(?=\r?$)'
 )
 
 $script:LatestMajorCache = @{}
+$script:TagExistsCache = @{}
 
 function Assert-Prerequisites {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -167,6 +173,91 @@ function Update-WorkflowMajorVersions {
     }
 
     return $bumps.ToArray()
+}
+
+function Test-ActionTagExists {
+    param(
+        [Parameter(Mandatory)][string] $RepoSlug,
+        [Parameter(Mandatory)][string] $TagName
+    )
+
+    $key = "$($RepoSlug.ToLowerInvariant())@$TagName"
+    if ($script:TagExistsCache.ContainsKey($key)) {
+        return $script:TagExistsCache[$key]
+    }
+
+    # Check exact tag ref (git/ref returns an array on prefix match, so require an object matching refs/tags/<TagName>).
+    $ref = gh api "repos/$RepoSlug/git/ref/tags/$TagName" --jq 'if type == "object" then .ref else empty end' 2>$null
+    $exists = ($LASTEXITCODE -eq 0 -and $ref -eq "refs/tags/$TagName")
+
+    $script:TagExistsCache[$key] = $exists
+    return $exists
+}
+
+function Update-WorkflowToMajorRefs {
+    param(
+        [Parameter(Mandatory)][string] $RepoPath,
+        [switch] $WhatIfMode,
+        [System.Collections.Generic.HashSet[string]] $AlreadyBumped
+    )
+
+    $workflowDir = Join-Path $RepoPath '.github\workflows'
+    $files = Get-ChildItem -LiteralPath $workflowDir -File |
+        Where-Object { $_.Extension -in @('.yml', '.yaml') }
+
+    $unpinned = [System.Collections.Generic.List[pscustomobject]]::new()
+
+    foreach ($file in $files) {
+        $content = [IO.File]::ReadAllText($file.FullName)
+
+        $updated = $script:UsesTagRegex.Replace($content, {
+            param($m)
+            $action = $m.Groups['action'].Value
+            if ($action -match '/\.github/workflows/') {
+                return $m.Value
+            }
+
+            $currentRef = $m.Groups['ref'].Value
+            # Already a major-only tag (e.g. v7).
+            if ($currentRef -notmatch '\.') {
+                return $m.Value
+            }
+            if ($AlreadyBumped -and $AlreadyBumped.Contains("$($file.Name)|$action|$currentRef")) {
+                return $m.Value
+            }
+
+            $segments = $action.Split('/')
+            $repoSlug = "$($segments[0])/$($segments[1])"
+            $major = $m.Groups['major'].Value
+
+            $targetRef = $null
+            foreach ($candidate in @("v$major", "$major")) {
+                if (Test-ActionTagExists -RepoSlug $repoSlug -TagName $candidate) {
+                    $targetRef = $candidate
+                    break
+                }
+            }
+
+            if ($null -eq $targetRef) {
+                Write-Warning "$($file.Name): keeping $action@$currentRef (no floating major tag v$major or $major found upstream)."
+                return $m.Value
+            }
+
+            $unpinned.Add([pscustomobject]@{
+                File   = $file.Name
+                Action = $action
+                From   = $currentRef
+                To     = $targetRef
+            })
+            return "$($m.Groups['prefix'].Value)$action@$targetRef$($m.Groups['suffix'].Value)"
+        })
+
+        if ($updated -ne $content -and -not $WhatIfMode) {
+            [IO.File]::WriteAllText($file.FullName, $updated, [System.Text.UTF8Encoding]::new($false))
+        }
+    }
+
+    return $unpinned.ToArray()
 }
 
 function Test-IsOnlyWorkflowCall {
@@ -391,6 +482,7 @@ function Invoke-RepoUpdate {
             Repository        = $RepoDir.Name
             Status            = 'Skipped (no workflows)'
             Bumps             = 0
+            Unpinned          = 0
             PermissionsAdded  = 0
             PermissionsReview = $null
             LockfileValid     = $null
@@ -403,6 +495,13 @@ function Invoke-RepoUpdate {
     $bumps = @()
     if (-not $SkipMajorBump) {
         $bumps = @(Update-WorkflowMajorVersions -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode)
+    }
+
+    $unpinned = @()
+    if ($UnpinToMajor) {
+        $bumpedSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($b in $bumps) { [void]$bumpedSet.Add("$($b.File)|$($b.Action)|$($b.From)") }
+        $unpinned = @(Update-WorkflowToMajorRefs -RepoPath $RepoDir.FullName -WhatIfMode:$whatIfMode -AlreadyBumped:$bumpedSet)
     }
 
     $permChanges = @()
@@ -429,7 +528,7 @@ function Invoke-RepoUpdate {
         }
         elseif ($PSCmdlet.ShouldProcess($RepoDir.Name, 'Generate and verify .github/workflows/actions.lock')) {
             $lockArgs = @('actions-lock', '--no-interactive')
-            if ($NoNarrow) { $lockArgs += '--no-narrow' }
+            if ($NoNarrow -or $UnpinToMajor) { $lockArgs += '--no-narrow' }
 
             $lockOutput = & gh @lockArgs 2>&1
             if ($LASTEXITCODE -ne 0) {
@@ -472,6 +571,7 @@ function Invoke-RepoUpdate {
             Repository        = $RepoDir.Name
             Status            = $status
             Bumps             = $bumps.Count
+            Unpinned          = $unpinned.Count
             PermissionsAdded  = $permChanges.Count
             PermissionsReview = if ($permReviewFiles.Count -gt 0) { $permReviewFiles -join ', ' } else { $null }
             LockfileValid     = $lockValid
@@ -499,6 +599,7 @@ foreach ($repoDir in $targets) {
             Repository        = $repoDir.Name
             Status            = 'Failed'
             Bumps             = $null
+            Unpinned          = $null
             PermissionsAdded  = $null
             PermissionsReview = $null
             LockfileValid     = $null
