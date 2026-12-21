@@ -168,8 +168,8 @@ jobs:
         Set-Content -Path (Join-Path $script:root 'other-repo\.github\workflows\ci.yml') -Value $sampleWorkflow
     }
 
-    It 'filters by prefix, bumps major versions, preserves reusable/SHA/local refs, and runs gh actions-lock' {
-        foreach ($name in @('wl-app', 'terraform-mod')) {
+    It 'processes all repos by default, supports -Prefix filtering, bumps major versions, preserves reusable/SHA/local refs, and runs gh actions-lock' {
+        foreach ($name in @('wl-app', 'terraform-mod', 'other-repo')) {
             $dir = Join-Path $script:root $name
             Remove-Item -LiteralPath (Join-Path $dir '.git') -Recurse -Force
             git -C $dir init --quiet
@@ -179,9 +179,13 @@ jobs:
             git -C $dir commit -m init --quiet
         }
 
+        $filtered = @(& $script:command -Root $script:root -Prefix @('wl-', 'cp-', 'terraform-') -WhatIf)
+        $filtered.Repository | Should -Be @('cp-platform', 'terraform-mod', 'wl-app')
+
+        $stub.calls = @()
         $results = @(& $script:command -Root $script:root)
 
-        $results.Repository | Should -Be @('cp-platform', 'terraform-mod', 'wl-app')
+        $results.Repository | Should -Be @('cp-platform', 'other-repo', 'terraform-mod', 'wl-app')
         ($results | Where-Object Repository -eq 'cp-platform').Status | Should -Be 'Skipped (no workflows)'
 
         $wl = $results | Where-Object Repository -eq 'wl-app'
