@@ -4,8 +4,8 @@ Bumps major GitHub Actions versions in local repos, generates .github/workflows/
 via `gh actions-lock`, and optionally runs `zizmor`.
 
 .DESCRIPTION
-Scans local git repositories under -Root whose directory name matches -Prefix
-(default: wl-, cp-, terraform-). For each repository containing workflows:
+Scans local git repositories under -Root (all repos by default; narrow with -Prefix,
+-RepoFilter, or -Exclude). For each repository containing workflows:
   1. Bumps semver-tagged action `uses:` refs (e.g. actions/checkout@v6 -> @v7) across
      .github/workflows/*.y*ml and .github/actions/**/action.y*ml to the latest stable
      major version using cached GitHub release/tag lookups. Reusable workflows, local/self-repo
@@ -43,10 +43,10 @@ Does not clone, commit, push, or create pull requests.
 .\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -RunZizmor
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -Prefix '' -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
 
 .EXAMPLE
-.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^wl-example' -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
+.\Update-ActionsLockfiles.ps1 -Root C:\repos -RepoFilter '^my-prefix-' -UnpinToMajor -AddMissingPermissions -FixExcessivePermissions -ZizmorFixMode all -RunZizmor
 
 .NOTES
 Prerequisites:
@@ -68,7 +68,7 @@ Prerequisites:
 param(
     [string[]] $Root = @('.'),
 
-    [string[]] $Prefix = @('wl-', 'cp-', 'terraform-'),
+    [string[]] $Prefix = @(),
 
     [string] $RepoFilter,
 
@@ -1107,8 +1107,10 @@ function Repair-ExcessiveWorkflowPermissions {
 }
 
 function Get-LocalRepositories {
-    $escapedPrefixes = $Prefix | ForEach-Object { [regex]::Escape($_) }
-    $prefixPattern = '^(' + ($escapedPrefixes -join '|') + ')'
+    $activePrefixes = @($Prefix | Where-Object { $_ -ne '' })
+    $prefixPattern = if ($activePrefixes.Count -gt 0) {
+        '^(' + (($activePrefixes | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')'
+    } else { $null }
 
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
@@ -1129,7 +1131,7 @@ function Get-LocalRepositories {
             }
 
             foreach ($repoDir in $toCheck) {
-                if ($repoDir.Name -notmatch $prefixPattern) { continue }
+                if ($prefixPattern -and $repoDir.Name -notmatch $prefixPattern) { continue }
                 if ($RepoFilter -and $repoDir.Name -notmatch $RepoFilter) { continue }
                 if ($repoDir.Name -in $Exclude) { continue }
                 if ($seen.Add($repoDir.FullName)) {
